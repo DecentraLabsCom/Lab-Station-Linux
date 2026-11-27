@@ -8,12 +8,13 @@ $ErrorActionPreference = 'Stop'
 
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $fmuExecutorSourcePath = (Resolve-Path -LiteralPath $FmuExecutorSource -ErrorAction Stop).Path
-$fmuExecutorCommitPath = Join-Path $repositoryRoot 'internal\agent\fmu_executor_commit.txt'
-$fmuExecutorCommit = (Get-Content -LiteralPath $fmuExecutorCommitPath -Raw).Trim()
+$fmuExecutorLockPath = Join-Path $repositoryRoot 'internal\agent\fmu_executor_source_lock.json'
+$fmuExecutorLock = Get-Content -LiteralPath $fmuExecutorLockPath -Raw | ConvertFrom-Json
+$fmuExecutorCommit = ([string]$fmuExecutorLock.commit).Trim()
 $docker = Get-Command docker -ErrorAction SilentlyContinue
 
 if ($fmuExecutorCommit -notmatch '^[0-9a-f]{40}$') {
-    throw "The pinned FMU Executor commit in $fmuExecutorCommitPath is invalid."
+    throw "The pinned FMU Executor commit in $fmuExecutorLockPath is invalid."
 }
 
 if (-not $docker) {

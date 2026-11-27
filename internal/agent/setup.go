@@ -25,17 +25,10 @@ import (
 	"github.com/decentralabs/lab-station-linux/internal/privileged"
 )
 
-//go:embed fmu_executor_version.txt
-var pinnedFMUExecutorVersion string
+//go:embed fmu_executor_source_lock.json
+var pinnedFMUExecutorSourceLockJSON []byte
 
-//go:embed fmu_executor_commit.txt
-var pinnedFMUExecutorCommit string
-
-//go:embed fmu_executor_sha256.txt
-var pinnedFMUExecutorSourceTreeSHA256 string
-
-//go:embed fmu_executor_payload_sha256.txt
-var pinnedFMUExecutorRuntimePayloadSHA256 string
+var pinnedFMUExecutorSourceLock fmuExecutorSourceLock
 
 var publicKeyPattern = regexp.MustCompile(`^ssh-ed25519 [A-Za-z0-9+/]+={0,2}( [^\r\n]{1,128})?$`)
 var wakeInterfacePattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,15}$`)
@@ -388,20 +381,23 @@ func installFmuExecutor(source string) error {
 }
 
 func validateFMUExecutorSource(source string) error {
+	lock := pinnedFMUExecutorSourceLock
 	return validateFMUExecutorSourceWithPins(
 		source,
-		strings.TrimSpace(pinnedFMUExecutorVersion),
-		strings.TrimSpace(pinnedFMUExecutorCommit),
-		strings.TrimSpace(pinnedFMUExecutorSourceTreeSHA256),
-		strings.TrimSpace(pinnedFMUExecutorRuntimePayloadSHA256),
+		strings.TrimSpace(lock.Version),
+		strings.TrimSpace(lock.Commit),
+		strings.TrimSpace(lock.SourceTree.SHA256),
+		strings.TrimSpace(lock.RuntimePayload.SHA256),
 	)
 }
 
 type fmuExecutorSourceLock struct {
-	Repository string `json:"repository"`
-	Version    string `json:"version"`
-	Commit     string `json:"commit"`
-	SourceTree struct {
+	SchemaVersion    int    `json:"schemaVersion"`
+	Repository       string `json:"repository"`
+	Version          string `json:"version"`
+	RuntimeDownloads bool   `json:"runtimeDownloads"`
+	Commit           string `json:"commit"`
+	SourceTree       struct {
 		Format string `json:"format"`
 		SHA256 string `json:"sha256"`
 	} `json:"sourceTree"`
@@ -409,6 +405,17 @@ type fmuExecutorSourceLock struct {
 		Format string `json:"format"`
 		SHA256 string `json:"sha256"`
 	} `json:"runtimePayload"`
+	ContainerImage struct {
+		Repository string `json:"repository"`
+		Reference  string `json:"reference"`
+		Digest     string `json:"digest"`
+	} `json:"containerImage"`
+}
+
+func init() {
+	if err := json.Unmarshal(pinnedFMUExecutorSourceLockJSON, &pinnedFMUExecutorSourceLock); err != nil {
+		panic(fmt.Errorf("embedded FMU Executor source lock is invalid: %w", err))
+	}
 }
 
 func validateFMUExecutorSourceWithPins(source, versionPin, commitPin, sourceTreePin, runtimePayloadPin string) error {
@@ -465,9 +472,15 @@ func validateFMUExecutorSourceWithPins(source, versionPin, commitPin, sourceTree
 	if err := json.Unmarshal(lockBytes, &lock); err != nil {
 		return fmt.Errorf("FMU Executor source lock is invalid: %w", err)
 	}
-	if lock.Repository != "DecentraLabsCom/FMU-Executor" || lock.Version != versionPin || lock.Commit != commitPin ||
+	imageReference := fmt.Sprintf("%s:%s@%s", lock.ContainerImage.Repository, lock.Version, lock.ContainerImage.Digest)
+	if lock.SchemaVersion != 1 || lock.Repository != "DecentraLabsCom/FMU-Executor" ||
+		lock.RuntimeDownloads || lock.Version != versionPin || lock.Commit != commitPin ||
 		lock.SourceTree.Format != "git-ls-tree-manifest-v1" || lock.SourceTree.SHA256 != sourceTreePin ||
-		lock.RuntimePayload.Format != "sha256-path-manifest-v1" || lock.RuntimePayload.SHA256 != runtimePayloadPin {
+		lock.RuntimePayload.Format != "sha256-path-manifest-v1" || lock.RuntimePayload.SHA256 != runtimePayloadPin ||
+		lock.ContainerImage.Repository != "ghcr.io/decentralabscom/fmu-executor" ||
+		!strings.HasPrefix(lock.ContainerImage.Digest, "sha256:") ||
+		!fmuSHA256Pattern.MatchString(strings.TrimPrefix(lock.ContainerImage.Digest, "sha256:")) ||
+		lock.ContainerImage.Reference != imageReference {
 		return errors.New("FMU Executor source lock does not match the station's pinned release")
 	}
 	runtimePayloadDigest, err := fmuExecutorRuntimePayloadDigest(source)

@@ -26,14 +26,41 @@ for arch in amd64 arm64; do
     grep -F '"contractVersion":"3.0.0"' "$manifest" >/dev/null
     grep -F '"runtimeDownloads":false' "$manifest" >/dev/null
     if [ -n "$VALID_FMU_SOURCE" ]; then
-        pinned_fmu_version=$(tr -d '\r\n' < "$ROOT/internal/agent/fmu_executor_version.txt")
-        pinned_fmu_commit=$(tr -d '\r\n' < "$ROOT/internal/agent/fmu_executor_commit.txt")
-        pinned_fmu_sha256=$(tr -d '\r\n' < "$ROOT/internal/agent/fmu_executor_sha256.txt")
-        pinned_fmu_runtime_sha256=$(tr -d '\r\n' < "$ROOT/internal/agent/fmu_executor_payload_sha256.txt")
-        grep -F "\"fmuExecutorVersion\":\"$pinned_fmu_version\"" "$manifest" >/dev/null
-        grep -F "\"fmuExecutorCommit\":\"$pinned_fmu_commit\"" "$manifest" >/dev/null
-        grep -F "\"fmuExecutorSha256\":\"$pinned_fmu_sha256\"" "$manifest" >/dev/null
-        grep -F "\"fmuExecutorRuntimeSha256\":\"$pinned_fmu_runtime_sha256\"" "$manifest" >/dev/null
+        python3 - "$ROOT/internal/agent/fmu_executor_source_lock.json" "$manifest" "$archive" <<'PY'
+import json
+import sys
+import tarfile
+from pathlib import Path
+
+source_lock = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+release_manifest = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+expected = {
+    "fmuExecutorVersion": source_lock["version"],
+    "fmuExecutorCommit": source_lock["commit"],
+    "fmuExecutorSha256": source_lock["sourceTree"]["sha256"],
+    "fmuExecutorRuntimeSha256": source_lock["runtimePayload"]["sha256"],
+    "fmuExecutorContainerImageDigest": source_lock["containerImage"]["digest"],
+    "fmuExecutorContainerImageReference": source_lock["containerImage"]["reference"],
+}
+for field, value in expected.items():
+    if release_manifest.get(field) != value:
+        raise SystemExit(f"release manifest {field} does not match the canonical source lock")
+
+lock_member = "payload/usr/share/decentralabs/lab-station/fmu-executor-source/SOURCE.lock.json"
+with tarfile.open(sys.argv[3], "r:gz") as archive:
+    packaged_lock_entry = next(
+        (member for member in archive.getmembers() if member.name.removeprefix("./") == lock_member),
+        None,
+    )
+    if packaged_lock_entry is None:
+        raise SystemExit("packaged FMU Executor source lock is missing")
+    packaged_lock_stream = archive.extractfile(packaged_lock_entry)
+    if packaged_lock_stream is None:
+        raise SystemExit("packaged FMU Executor source lock could not be read")
+    packaged_lock = json.load(packaged_lock_stream)
+if packaged_lock != source_lock:
+    raise SystemExit("packaged FMU Executor source lock does not match the canonical release lock")
+PY
         tar -tzf "$archive" | grep -F 'payload/usr/share/decentralabs/lab-station/fmu-executor-source/SOURCE.lock.json' >/dev/null
         tar -tzf "$archive" | grep -F 'payload/usr/share/decentralabs/lab-station/fmu-executor-source/requirements.txt' >/dev/null
         tar -tzf "$archive" | grep -F 'payload/usr/share/decentralabs/lab-station/fmu-executor-source/app/main.py' >/dev/null
@@ -42,6 +69,8 @@ for arch in amd64 arm64; do
         grep -F '"fmuExecutorCommit":null' "$manifest" >/dev/null
         grep -F '"fmuExecutorSha256":null' "$manifest" >/dev/null
         grep -F '"fmuExecutorRuntimeSha256":null' "$manifest" >/dev/null
+        grep -F '"fmuExecutorContainerImageDigest":null' "$manifest" >/dev/null
+        grep -F '"fmuExecutorContainerImageReference":null' "$manifest" >/dev/null
     fi
     if [ "$arch" = amd64 ] && [ -n "$VALID_FMU_SOURCE" ]; then
         grep -F '"smartWarehouseDemo":true' "$manifest" >/dev/null

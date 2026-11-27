@@ -96,7 +96,7 @@ jobs:
 
       - name: Read pinned FMU Executor commit
         id: fmu-pin
-        run: echo "commit=$(tr -d '\r\n' < internal/agent/fmu_executor_commit.txt)" >> "$GITHUB_OUTPUT"
+        run: python3 -c 'import json; print("commit=" + json.load(open("internal/agent/fmu_executor_source_lock.json", encoding="utf-8"))["commit"])' >> "$GITHUB_OUTPUT"
 
       - name: Check out the pinned FMU Executor source
         uses: actions/checkout@v7

@@ -4,15 +4,57 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 VERSION=${VERSION:-$(cat "$ROOT/VERSION")}
 OUTPUT_DIR=${OUTPUT_DIR:-$ROOT/dist}
-PINNED_FMU_EXECUTOR_VERSION=$(tr -d '\r\n' < "$ROOT/internal/agent/fmu_executor_version.txt")
-PINNED_FMU_EXECUTOR_COMMIT=$(tr -d '\r\n' < "$ROOT/internal/agent/fmu_executor_commit.txt")
-PINNED_FMU_EXECUTOR_SHA256=$(tr -d '\r\n' < "$ROOT/internal/agent/fmu_executor_sha256.txt")
-PINNED_FMU_EXECUTOR_RUNTIME_SHA256=$(tr -d '\r\n' < "$ROOT/internal/agent/fmu_executor_payload_sha256.txt")
+FMU_EXECUTOR_SOURCE_LOCK="$ROOT/internal/agent/fmu_executor_source_lock.json"
+read_fmu_executor_pin() {
+    python3 - "$FMU_EXECUTOR_SOURCE_LOCK" "$1" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+lock = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+value = lock
+for key in sys.argv[2].split("."):
+    value = value[key]
+print(value)
+PY
+}
+PINNED_FMU_EXECUTOR_VERSION=$(read_fmu_executor_pin version)
+PINNED_FMU_EXECUTOR_COMMIT=$(read_fmu_executor_pin commit)
+PINNED_FMU_EXECUTOR_SHA256=$(read_fmu_executor_pin sourceTree.sha256)
+PINNED_FMU_EXECUTOR_RUNTIME_SHA256=$(read_fmu_executor_pin runtimePayload.sha256)
+PINNED_FMU_EXECUTOR_IMAGE_DIGEST=$(read_fmu_executor_pin containerImage.digest)
+PINNED_FMU_EXECUTOR_IMAGE_REFERENCE=$(read_fmu_executor_pin containerImage.reference)
+python3 - "$FMU_EXECUTOR_SOURCE_LOCK" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+lock = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+image = lock.get("containerImage", {})
+if (
+    lock.get("schemaVersion") != 1
+    or lock.get("repository") != "DecentraLabsCom/FMU-Executor"
+    or lock.get("runtimeDownloads") is not False
+    or not re.fullmatch(r"\d+\.\d+\.\d+", str(lock.get("version", "")))
+    or not re.fullmatch(r"[0-9a-f]{40}", str(lock.get("commit", "")))
+    or lock.get("sourceTree", {}).get("format") != "git-ls-tree-manifest-v1"
+    or not re.fullmatch(r"[0-9a-f]{64}", str(lock.get("sourceTree", {}).get("sha256", "")))
+    or lock.get("runtimePayload", {}).get("format") != "sha256-path-manifest-v1"
+    or not re.fullmatch(r"[0-9a-f]{64}", str(lock.get("runtimePayload", {}).get("sha256", "")))
+    or image.get("repository") != "ghcr.io/decentralabscom/fmu-executor"
+    or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(image.get("digest", "")))
+    or image.get("reference") != f"{image.get('repository')}:{lock.get('version')}@{image.get('digest')}"
+):
+    raise SystemExit("The FMU Executor source lock is invalid or not digest pinned.")
+PY
 FMU_EXECUTOR_SOURCE_DIR=
 FMU_EXECUTOR_VERSION_JSON=null
 FMU_EXECUTOR_COMMIT_JSON=null
 FMU_EXECUTOR_SHA256_JSON=null
 FMU_EXECUTOR_RUNTIME_SHA256_JSON=null
+FMU_EXECUTOR_IMAGE_DIGEST_JSON=null
+FMU_EXECUTOR_IMAGE_REFERENCE_JSON=null
 FMU_TEMP_DIR=
 FMU_WAREHOUSE_STAGE_DIR=
 FMU_REFERENCE_FMU_STAGE_DIR=
@@ -95,9 +137,9 @@ if [ -n "${FMU_EXECUTOR_SOURCE:-}" ]; then
     FMU_EXECUTOR_COMMIT_JSON="\"$SOURCE_COMMIT\""
     FMU_EXECUTOR_SHA256_JSON="\"$SOURCE_SHA256\""
     FMU_EXECUTOR_RUNTIME_SHA256_JSON="\"$SOURCE_RUNTIME_SHA256\""
-    printf '{"repository":"DecentraLabsCom/FMU-Executor","version":"%s","commit":"%s","sourceTree":{"format":"git-ls-tree-manifest-v1","sha256":"%s"},"runtimePayload":{"format":"sha256-path-manifest-v1","sha256":"%s"},"runtimeDownloads":false}\n' \
-        "$FMU_EXECUTOR_VERSION" "$SOURCE_COMMIT" "$SOURCE_SHA256" "$SOURCE_RUNTIME_SHA256" \
-        > "$FMU_EXECUTOR_SOURCE_DIR/SOURCE.lock.json"
+    FMU_EXECUTOR_IMAGE_DIGEST_JSON="\"$PINNED_FMU_EXECUTOR_IMAGE_DIGEST\""
+    FMU_EXECUTOR_IMAGE_REFERENCE_JSON="\"$PINNED_FMU_EXECUTOR_IMAGE_REFERENCE\""
+    install -m 0644 "$FMU_EXECUTOR_SOURCE_LOCK" "$FMU_EXECUTOR_SOURCE_DIR/SOURCE.lock.json"
 fi
 mkdir -p "$OUTPUT_DIR"
 
@@ -170,7 +212,7 @@ for GOARCH_VALUE in amd64 arm64; do
     fi
     signed=false
     if [ -n "${MINISIGN_SECRET_KEY:-}" ]; then signed=true; fi
-    printf '{"version":"%s","os":"linux","arch":"%s","contractVersion":"3.0.0","fmuExecutorVersion":%s,"fmuExecutorCommit":%s,"fmuExecutorSha256":%s,"fmuExecutorRuntimeSha256":%s,"smartWarehouseDemo":%s,"runtimeDownloads":false,"signed":%s}\n' \
-        "$VERSION" "$GOARCH_VALUE" "$FMU_EXECUTOR_VERSION_JSON" "$FMU_EXECUTOR_COMMIT_JSON" "$FMU_EXECUTOR_SHA256_JSON" "$FMU_EXECUTOR_RUNTIME_SHA256_JSON" "$SMART_WAREHOUSE_DEMO_JSON" "$signed" \
+    printf '{"version":"%s","os":"linux","arch":"%s","contractVersion":"3.0.0","fmuExecutorVersion":%s,"fmuExecutorCommit":%s,"fmuExecutorSha256":%s,"fmuExecutorRuntimeSha256":%s,"fmuExecutorContainerImageDigest":%s,"fmuExecutorContainerImageReference":%s,"smartWarehouseDemo":%s,"runtimeDownloads":false,"signed":%s}\n' \
+        "$VERSION" "$GOARCH_VALUE" "$FMU_EXECUTOR_VERSION_JSON" "$FMU_EXECUTOR_COMMIT_JSON" "$FMU_EXECUTOR_SHA256_JSON" "$FMU_EXECUTOR_RUNTIME_SHA256_JSON" "$FMU_EXECUTOR_IMAGE_DIGEST_JSON" "$FMU_EXECUTOR_IMAGE_REFERENCE_JSON" "$SMART_WAREHOUSE_DEMO_JSON" "$signed" \
         > "$OUTPUT_DIR/lab-station-linux-$VERSION-linux-$GOARCH_VALUE.manifest.json"
 done

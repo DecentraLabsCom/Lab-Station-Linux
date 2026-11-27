@@ -194,15 +194,20 @@ func TestSetupEndToEnd(t *testing.T) {
 		t.Skip("runs only inside the disposable setup integration container")
 	}
 	requireSetupRoot(t)
-	previousPins := []string{pinnedFMUExecutorVersion, pinnedFMUExecutorCommit, pinnedFMUExecutorSourceTreeSHA256, pinnedFMUExecutorRuntimePayloadSHA256}
-	pinnedFMUExecutorVersion = testFMUVersion
-	pinnedFMUExecutorCommit = testFMUCommit
-	pinnedFMUExecutorSourceTreeSHA256 = testFMUTree
+	previousPin := pinnedFMUExecutorSourceLock
+	pinnedFMUExecutorSourceLock = fmuExecutorSourceLock{
+		SchemaVersion: 1,
+		Repository:    "DecentraLabsCom/FMU-Executor",
+		Version:       testFMUVersion,
+		Commit:        testFMUCommit,
+	}
+	pinnedFMUExecutorSourceLock.ContainerImage.Repository = "ghcr.io/decentralabscom/fmu-executor"
+	pinnedFMUExecutorSourceLock.ContainerImage.Digest = "sha256:" + strings.Repeat("a", 64)
+	pinnedFMUExecutorSourceLock.ContainerImage.Reference = pinnedFMUExecutorSourceLock.ContainerImage.Repository + ":" + testFMUVersion + "@" + pinnedFMUExecutorSourceLock.ContainerImage.Digest
+	pinnedFMUExecutorSourceLock.SourceTree.Format = "git-ls-tree-manifest-v1"
+	pinnedFMUExecutorSourceLock.SourceTree.SHA256 = testFMUTree
 	defer func() {
-		pinnedFMUExecutorVersion = previousPins[0]
-		pinnedFMUExecutorCommit = previousPins[1]
-		pinnedFMUExecutorSourceTreeSHA256 = previousPins[2]
-		pinnedFMUExecutorRuntimePayloadSHA256 = previousPins[3]
+		pinnedFMUExecutorSourceLock = previousPin
 	}()
 	if err := os.MkdirAll("/etc/xrdp", 0o755); err != nil {
 		t.Fatal(err)
@@ -221,8 +226,9 @@ func TestSetupEndToEnd(t *testing.T) {
 		}
 	}
 	runtimeDigest := mustRuntimeDigest(t, fmuSource)
-	pinnedFMUExecutorRuntimePayloadSHA256 = runtimeDigest
-	lock := fmuExecutorSourceLock{Repository: "DecentraLabsCom/FMU-Executor", Version: testFMUVersion, Commit: testFMUCommit}
+	pinnedFMUExecutorSourceLock.RuntimePayload.Format = "sha256-path-manifest-v1"
+	pinnedFMUExecutorSourceLock.RuntimePayload.SHA256 = runtimeDigest
+	lock := pinnedFMUExecutorSourceLock
 	lock.SourceTree.Format, lock.SourceTree.SHA256 = "git-ls-tree-manifest-v1", testFMUTree
 	lock.RuntimePayload.Format, lock.RuntimePayload.SHA256 = "sha256-path-manifest-v1", runtimeDigest
 	lockBytes, err := json.Marshal(lock)
@@ -368,7 +374,7 @@ func TestSetupEndToEnd(t *testing.T) {
 	if data, err := os.ReadFile("/opt/decentralabs/fmu-executor/app/main.py"); err != nil || string(data) != "print('fmu')\n" {
 		t.Errorf("FMU source was not copied into the managed installation: %q, %v", data, err)
 	}
-	if version, err := os.ReadFile("/opt/decentralabs/fmu-executor/VERSION"); err != nil || strings.TrimSpace(string(version)) != strings.TrimSpace(pinnedFMUExecutorVersion) {
+	if version, err := os.ReadFile("/opt/decentralabs/fmu-executor/VERSION"); err != nil || strings.TrimSpace(string(version)) != strings.TrimSpace(pinnedFMUExecutorSourceLock.Version) {
 		t.Errorf("FMU version was not installed: %q, %v", version, err)
 	}
 	if lock, err := os.ReadFile("/opt/decentralabs/fmu-executor/SOURCE.lock.json"); err != nil || !strings.Contains(string(lock), testFMUCommit) || !strings.Contains(string(lock), runtimeDigest) {

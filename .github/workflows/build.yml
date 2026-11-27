@@ -40,7 +40,7 @@ jobs:
         run: python3 .gateway-contract-source/scripts/verify_station_contract_bundle.py --station-root "$GITHUB_WORKSPACE" --canonical-root "$GITHUB_WORKSPACE/.gateway-contract-source"
       - name: Read pinned FMU Executor commit
         id: fmu-pin
-        run: echo "commit=$(tr -d '\r\n' < internal/agent/fmu_executor_commit.txt)" >> "$GITHUB_OUTPUT"
+        run: python3 -c 'import json; print("commit=" + json.load(open("internal/agent/fmu_executor_source_lock.json", encoding="utf-8"))["commit"])' >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with:
           repository: DecentraLabsCom/FMU-Executor
@@ -157,7 +157,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Read pinned FMU Executor commit
         id: fmu-pin
-        run: echo "commit=$(tr -d '\r\n' < internal/agent/fmu_executor_commit.txt)" >> "$GITHUB_OUTPUT"
+        run: python3 -c 'import json; print("commit=" + json.load(open("internal/agent/fmu_executor_source_lock.json", encoding="utf-8"))["commit"])' >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with:
           repository: DecentraLabsCom/FMU-Executor

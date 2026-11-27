@@ -39,10 +39,14 @@ func createFMUExecutorSourceFixture(t *testing.T, version, commit, treeDigest st
 		t.Fatal(err)
 	}
 	lock := fmuExecutorSourceLock{
-		Repository: "DecentraLabsCom/FMU-Executor",
-		Version:    version,
-		Commit:     commit,
+		SchemaVersion: 1,
+		Repository:    "DecentraLabsCom/FMU-Executor",
+		Version:       version,
+		Commit:        commit,
 	}
+	lock.ContainerImage.Repository = "ghcr.io/decentralabscom/fmu-executor"
+	lock.ContainerImage.Digest = "sha256:" + strings.Repeat("a", 64)
+	lock.ContainerImage.Reference = lock.ContainerImage.Repository + ":" + version + "@" + lock.ContainerImage.Digest
 	lock.SourceTree.Format = "git-ls-tree-manifest-v1"
 	lock.SourceTree.SHA256 = treeDigest
 	lock.RuntimePayload.Format = "sha256-path-manifest-v1"
@@ -64,6 +68,30 @@ func TestValidateFMUExecutorSourceAcceptsPinnedContent(t *testing.T) {
 	}
 }
 
+func TestValidateFMUExecutorSourceRejectsMismatchedContainerDigestReference(t *testing.T) {
+	source := createFMUExecutorSourceFixture(t, testFMUVersion, testFMUCommit, testFMUTree)
+	lockPath := filepath.Join(source, "SOURCE.lock.json")
+	lockBytes, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lock fmuExecutorSourceLock
+	if err := json.Unmarshal(lockBytes, &lock); err != nil {
+		t.Fatal(err)
+	}
+	lock.ContainerImage.Reference += "-tampered"
+	lockBytes, err = json.Marshal(lock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockPath, lockBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateFMUExecutorSourceWithPins(source, testFMUVersion, testFMUCommit, testFMUTree, mustRuntimeDigest(t, source)); err == nil {
+		t.Fatal("source validator accepted a container image reference with a mismatched digest")
+	}
+}
+
 func TestPinnedFMUExecutorRuntimePayloadMatchesSharedCheckout(t *testing.T) {
 	source := os.Getenv("FMU_EXECUTOR_SOURCE")
 	if source == "" {
@@ -73,15 +101,15 @@ func TestPinnedFMUExecutorRuntimePayloadMatchesSharedCheckout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.TrimSpace(string(version)) != strings.TrimSpace(pinnedFMUExecutorVersion) {
-		t.Fatalf("shared FMU Executor version %q does not match station pin %q", strings.TrimSpace(string(version)), strings.TrimSpace(pinnedFMUExecutorVersion))
+	if strings.TrimSpace(string(version)) != strings.TrimSpace(pinnedFMUExecutorSourceLock.Version) {
+		t.Fatalf("shared FMU Executor version %q does not match station pin %q", strings.TrimSpace(string(version)), strings.TrimSpace(pinnedFMUExecutorSourceLock.Version))
 	}
 	digest, err := fmuExecutorRuntimePayloadDigest(source)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if digest != strings.TrimSpace(pinnedFMUExecutorRuntimePayloadSHA256) {
-		t.Fatalf("shared FMU Executor runtime payload digest %s does not match station pin %s", digest, strings.TrimSpace(pinnedFMUExecutorRuntimePayloadSHA256))
+	if digest != strings.TrimSpace(pinnedFMUExecutorSourceLock.RuntimePayload.SHA256) {
+		t.Fatalf("shared FMU Executor runtime payload digest %s does not match station pin %s", digest, strings.TrimSpace(pinnedFMUExecutorSourceLock.RuntimePayload.SHA256))
 	}
 }
 

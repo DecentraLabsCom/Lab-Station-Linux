@@ -122,7 +122,11 @@ func handlePrivilegedConnection(connection *net.UnixConn) {
 		writeSocketResponse(connection, socketResponse{Error: "caller identity is invalid"})
 		return
 	}
-	if peer.Username != "root" && peer.Username != "labstationd" {
+	processPrivilegedRequest(connection, peerUID, peer.Username)
+}
+
+func processPrivilegedRequest(connection *net.UnixConn, peerUID uint32, username string) {
+	if username != "root" && username != "labstationd" {
 		writeSocketResponse(connection, socketResponse{Error: "helper caller is not authorized for this operation"})
 		return
 	}
@@ -133,7 +137,7 @@ func handlePrivilegedConnection(connection *net.UnixConn) {
 		return
 	}
 	request, err := decodeRequest(strings.NewReader(string(encoded)))
-	if err != nil || requestOperationClass(request.Operation) != "control" || !callerCanRunOperation(peer.Username, request.Operation) {
+	if err != nil || requestOperationClass(request.Operation) != "control" || !callerCanRunOperation(username, request.Operation) {
 		writeSocketResponse(connection, socketResponse{Error: "helper caller is not authorized for this operation"})
 		return
 	}

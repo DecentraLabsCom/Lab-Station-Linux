@@ -13,6 +13,8 @@ import (
 const SocketRuntimeDirectoryName = "decentralabs-lab-station-helper"
 const SocketPath = "/run/" + SocketRuntimeDirectoryName + "/helper.sock"
 
+var socketPath = SocketPath
+
 const (
 	maxRequestBytes  = 8192
 	maxResponseBytes = 4096
@@ -32,7 +34,7 @@ func Call(ctx context.Context, payload []byte) (connected bool, output []byte, e
 		return false, nil, errors.New("privileged helper request has an invalid size")
 	}
 
-	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", SocketPath)
+	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", socketPath)
 	if err != nil {
 		return false, nil, err
 	}

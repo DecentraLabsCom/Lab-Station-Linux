@@ -1,9 +1,108 @@
 package agent
 
 import (
+	"fmt"
+	"os"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
+
+func runLeaseAdmissionIntegrationCases(t *testing.T, managedStateRoot string) {
+	t.Helper()
+	now := time.Now().UTC()
+	if err := CheckLeaseAdmission(t.TempDir(), now); err == nil || !strings.Contains(err.Error(), "outside the managed station directory") {
+		t.Fatalf("lease admission accepted a state path outside the managed root: %v", err)
+	}
+
+	group, err := user.LookupGroup("labstation")
+	if err != nil {
+		t.Fatalf("lookup managed station group: %v", err)
+	}
+	groupID, err := strconv.ParseUint(group.Gid, 10, 32)
+	if err != nil {
+		t.Fatalf("parse managed station group id: %v", err)
+	}
+	stateDir := filepath.Join(managedStateRoot, "coverage-admission-"+newID())
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
+		t.Fatalf("create isolated lease admission directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
+	writeState := func(t *testing.T, state leaseState) string {
+		t.Helper()
+		path := filepath.Join(stateDir, "lease-state.json")
+		_ = os.Remove(path)
+		if err := saveLeaseState(stateDir, state); err != nil {
+			t.Fatalf("write lease state: %v", err)
+		}
+		if err := os.Chown(path, 0, int(groupID)); err != nil {
+			t.Fatalf("set lease-state group ownership: %v", err)
+		}
+		if err := os.Chmod(path, 0o640); err != nil {
+			t.Fatalf("set lease-state permissions: %v", err)
+		}
+		return path
+	}
+	active := func(notBefore, expires time.Time) leaseState {
+		return leaseState{Active: &leaseRecord{
+			LeaseID:   "coverage-lease",
+			State:     "active",
+			NotBefore: notBefore.Format(time.RFC3339Nano),
+			ExpiresAt: expires.Format(time.RFC3339Nano),
+		}}
+	}
+	if err := CheckLeaseAdmission(stateDir, now); err == nil || !strings.Contains(err.Error(), "lease state file permissions are unsafe") {
+		t.Fatalf("lease admission accepted a missing state file: %v", err)
+	}
+	if err := CheckLeaseAdmission(filepath.Join(managedStateRoot, "..", "outside"), now); err == nil {
+		t.Fatal("lease admission accepted a normalized path that escapes the managed root")
+	}
+	path := writeState(t, leaseState{})
+	if err := CheckLeaseAdmission(stateDir, now); err == nil || !strings.Contains(err.Error(), "no active lease is available") {
+		t.Fatalf("lease admission accepted an empty journal: %v", err)
+	}
+	path = writeState(t, active(now.Add(time.Minute), now.Add(2*time.Minute)))
+	if err := CheckLeaseAdmission(stateDir, now); err == nil || !strings.Contains(err.Error(), "lease admission has not started") {
+		t.Fatalf("lease admission accepted a future lease: %v", err)
+	}
+	path = writeState(t, active(now.Add(-2*time.Minute), now.Add(-time.Minute)))
+	if err := CheckLeaseAdmission(stateDir, now); err == nil || !strings.Contains(err.Error(), "lease has expired") {
+		t.Fatalf("lease admission accepted an expired lease: %v", err)
+	}
+	path = writeState(t, active(now.Add(-time.Minute), now.Add(time.Minute)))
+	if err := CheckLeaseAdmission(stateDir, now); err != nil {
+		t.Fatalf("lease admission rejected the current active window: %v", err)
+	}
+	if err := os.Chmod(path, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckLeaseAdmission(stateDir, now); err == nil || !strings.Contains(err.Error(), "lease state file permissions are unsafe") {
+		t.Fatalf("lease admission accepted a world-writable state file: %v", err)
+	}
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	linkedDir := filepath.Join(managedStateRoot, "coverage-admission-link-"+newID())
+	if err := os.Symlink(stateDir, linkedDir); err != nil {
+		t.Fatalf("create lease-directory symlink: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Remove(linkedDir) })
+	if err := CheckLeaseAdmission(linkedDir, now); err == nil || !strings.Contains(err.Error(), "permissions are unsafe") {
+		t.Fatalf("lease admission followed a symlinked state directory: %v", err)
+	}
+
+	missingDir := filepath.Join(managedStateRoot, fmt.Sprintf("coverage-admission-missing-%s", newID()))
+	if err := os.Mkdir(missingDir, 0o700); err != nil {
+		t.Fatalf("create incomplete admission directory: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(missingDir) })
+	if err := CheckLeaseAdmission(missingDir, now); err == nil || !strings.Contains(err.Error(), "lease state file permissions are unsafe") {
+		t.Fatalf("lease admission accepted a missing journal: %v", err)
+	}
+}
 
 func validV2LeaseRequest(now time.Time, command string) Request {
 	return Request{

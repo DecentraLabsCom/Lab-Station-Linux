@@ -164,3 +164,60 @@ func TestXrdpSessionHasXauth(t *testing.T) {
 		t.Fatal("xauth unavailable to the managed account was reported as available")
 	}
 }
+
+func TestDisconnectedSessionPolicyParsingAndReadiness(t *testing.T) {
+	cases := []struct {
+		name          string
+		input         string
+		wantKill      bool
+		wantHasKill   bool
+		wantLimit     int
+		wantHasLimit  bool
+		wantErrorText string
+	}{
+		{name: "case-insensitive options and comments", input: "KillDisconnected=true\n[Sessions]\n; ignored=true\nkilldisconnected = YES\nDisconnectedTimeLimit = 240\n[Globals]\nDisconnectedTimeLimit=5\n", wantKill: true, wantHasKill: true, wantLimit: 240, wantHasLimit: true},
+		{name: "explicit disabled policy", input: "[Sessions]\nKillDisconnected=off\nDisconnectedTimeLimit=0\n", wantHasKill: true, wantHasLimit: true},
+		{name: "no session policy", input: "[Globals]\nKillDisconnected=true\n", wantErrorText: ""},
+		{name: "duplicate kill setting", input: "[Sessions]\nKillDisconnected=true\nKillDisconnected=false\n", wantErrorText: "multiple KillDisconnected"},
+		{name: "duplicate timeout setting", input: "[Sessions]\nDisconnectedTimeLimit=1\nDisconnectedTimeLimit=2\n", wantErrorText: "multiple DisconnectedTimeLimit"},
+		{name: "duplicate sessions section", input: "[Sessions]\nKillDisconnected=true\n[Sessions]\nDisconnectedTimeLimit=240\n", wantErrorText: "multiple [Sessions]"},
+		{name: "invalid boolean", input: "[Sessions]\nKillDisconnected=sometimes\n", wantErrorText: "invalid KillDisconnected"},
+		{name: "invalid timeout", input: "[Sessions]\nDisconnectedTimeLimit=forever\n", wantErrorText: "invalid DisconnectedTimeLimit"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			kill, hasKill, limit, hasLimit, err := parseXrdpDisconnectedSessionPolicy(testCase.input)
+			if testCase.wantErrorText != "" {
+				if err == nil || !strings.Contains(err.Error(), testCase.wantErrorText) {
+					t.Fatalf("parse error = %v, want %q", err, testCase.wantErrorText)
+				}
+				return
+			}
+			if err != nil || kill != testCase.wantKill || hasKill != testCase.wantHasKill || limit != testCase.wantLimit || hasLimit != testCase.wantHasLimit {
+				t.Fatalf("parsed policy = %t/%t %d/%t, %v", kill, hasKill, limit, hasLimit, err)
+			}
+		})
+	}
+
+	missing := xrdpDisconnectedSessionPolicyStatus(filepath.Join(t.TempDir(), "missing-sesman.ini"))
+	if missing["available"] != false || !strings.Contains(missing["message"].(string), "unavailable") {
+		t.Fatalf("missing sesman status = %#v", missing)
+	}
+	path := filepath.Join(t.TempDir(), "sesman.ini")
+	for _, testCase := range []struct {
+		contents string
+		ready    bool
+	}{
+		{contents: "[Sessions]\nKillDisconnected=false\nDisconnectedTimeLimit=240\n"},
+		{contents: "[Sessions]\nKillDisconnected=true\nDisconnectedTimeLimit=180\n"},
+		{contents: "[Sessions]\nKillDisconnected=true\nDisconnectedTimeLimit=240\n", ready: true},
+	} {
+		if err := os.WriteFile(path, []byte(testCase.contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		status := xrdpDisconnectedSessionPolicyStatus(path)
+		if status["ready"] != testCase.ready || status["configured"] != testCase.ready || status["available"] != true {
+			t.Fatalf("sesman status = %#v, want ready=%t", status, testCase.ready)
+		}
+	}
+}

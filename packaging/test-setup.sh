@@ -28,7 +28,15 @@ printf '[Globals]\nEnableUserWindowManager=true\n\n[Security]\nXAuthorityInSyste
 cat > "$FAKE_BIN/systemctl" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> /tmp/labstation-test-systemctl.log
-exit 0
+for failure in "${LABSTATION_TEST_SYSTEMCTL_FAIL_EXACT_1:-}" "${LABSTATION_TEST_SYSTEMCTL_FAIL_EXACT_2:-}"; do
+  if [ -n "$failure" ] && [ "$*" = "$failure" ]; then
+    exit 1
+  fi
+done
+if [ -n "${LABSTATION_TEST_SYSTEMCTL_FAIL_MATCH:-}" ] && printf '%s\n' "$*" | grep -Fq "$LABSTATION_TEST_SYSTEMCTL_FAIL_MATCH"; then
+  exit 1
+fi
+exit "${LABSTATION_TEST_SYSTEMCTL_EXIT:-0}"
 EOF
 
 cat > "$FAKE_BIN/sshd" <<'EOF'
@@ -145,11 +153,20 @@ EOF
 cat > "$FAKE_BIN/python3" <<'EOF'
 #!/bin/sh
 [ "$1" = "-m" ] && [ "$2" = "venv" ] || exit 2
+if [ "${LABSTATION_TEST_PYTHON_VENV_FAIL:-0}" = 1 ]; then
+  echo 'python3: Synthetic venv creation failure' >&2
+  exit 1
+fi
 venv=$4
 mkdir -p "$venv/bin"
-cat > "$venv/bin/python" <<'PYTHON'
+if [ "${LABSTATION_TEST_PIP_FAIL:-0}" = 1 ]; then
+  python_exit=1
+else
+  python_exit=0
+fi
+cat > "$venv/bin/python" <<PYTHON
 #!/bin/sh
-exit 0
+exit $python_exit
 PYTHON
 chmod 0755 "$venv/bin/python"
 EOF
@@ -157,11 +174,29 @@ EOF
 cat > "$FAKE_BIN/ethtool" <<'EOF'
 #!/bin/sh
 if [ "$1" = "--show-wol" ]; then
-  printf 'Supports Wake-on: pumbg\nWake-on: %s\n' "$(cat /tmp/labstation-test-wol-mode)"
+  if [ "${LABSTATION_TEST_ETHTOOL_SHOW_FAIL:-0}" = 1 ]; then
+    echo 'ethtool: Synthetic state query failure' >&2
+    exit 1
+  fi
+  supports=${LABSTATION_TEST_ETHTOOL_SUPPORTS:-pumbg}
+  if [ -n "${LABSTATION_TEST_ETHTOOL_SUPPORTS_AFTER_CHANGE:-}" ] && [ -f /tmp/labstation-test-wol-changed ]; then
+    supports=$LABSTATION_TEST_ETHTOOL_SUPPORTS_AFTER_CHANGE
+  fi
+  printf 'Supports Wake-on: %s\n' "$supports"
+  if [ "${LABSTATION_TEST_ETHTOOL_NO_MODE:-0}" != 1 ]; then
+    printf 'Wake-on: %s\n' "$(cat /tmp/labstation-test-wol-mode)"
+  fi
   exit 0
 fi
 if [ "$1" = "--change" ] && [ "$3" = "wol" ] && [ "$4" = "g" ]; then
-  printf 'g\n' > /tmp/labstation-test-wol-mode
+  if [ "${LABSTATION_TEST_ETHTOOL_CHANGE_FAIL:-0}" = 1 ]; then
+    echo 'ethtool: Synthetic change failure' >&2
+    exit 1
+  fi
+  if [ "${LABSTATION_TEST_ETHTOOL_CHANGE_PERSIST:-1}" = 1 ]; then
+    printf 'g\n' > /tmp/labstation-test-wol-mode
+  fi
+  : > /tmp/labstation-test-wol-changed
   exit 0
 fi
 exit 2
@@ -170,12 +205,22 @@ EOF
 cat > "$FAKE_BIN/rc-service" <<'EOF'
 #!/bin/sh
 printf 'rc-service %s\n' "$*" >> /tmp/labstation-test-openrc.log
+for failure in "${LABSTATION_TEST_OPENRC_FAIL_EXACT_1:-}" "${LABSTATION_TEST_OPENRC_FAIL_EXACT_2:-}"; do
+  if [ -n "$failure" ] && [ "$*" = "$failure" ]; then
+    exit 1
+  fi
+done
 exit 0
 EOF
 
 cat > "$FAKE_BIN/rc-update" <<'EOF'
 #!/bin/sh
 printf 'rc-update %s\n' "$*" >> /tmp/labstation-test-openrc.log
+for failure in "${LABSTATION_TEST_OPENRC_FAIL_EXACT_1:-}" "${LABSTATION_TEST_OPENRC_FAIL_EXACT_2:-}"; do
+  if [ -n "$failure" ] && [ "$*" = "$failure" ]; then
+    exit 1
+  fi
+done
 exit 0
 EOF
 
@@ -190,10 +235,11 @@ export LABSTATION_SETUP_E2E=1
 if [ -n "${LABSTATION_SETUP_TEST_BINARY:-}" ]; then
     "$LABSTATION_SETUP_TEST_BINARY" -test.run '^TestSetupEndToEnd$'
 else
-    COVERAGE_REPORT=$(go test -coverprofile=/tmp/labstation-setup.cover ./internal/agent && go tool cover -func=/tmp/labstation-setup.cover)
-    printf '%s\n' "$COVERAGE_REPORT" | grep -E 'setup.go:.*|total:'
+	go test -coverprofile=/tmp/labstation-setup.cover ./internal/agent
+	COVERAGE_REPORT=$(go tool cover -func=/tmp/labstation-setup.cover)
+    printf '%s\n' "$COVERAGE_REPORT" | grep -E '^github.com/decentralabs/lab-station-linux/internal/agent/|^total:'
     AGENT_COVERAGE=$(printf '%s\n' "$COVERAGE_REPORT" | awk '$1 == "total:" { gsub("%", "", $3); print $3 }')
-    COVERAGE_MINIMUM=${LABSTATION_COVERAGE_MINIMUM:-65.0}
+    COVERAGE_MINIMUM=${LABSTATION_COVERAGE_MINIMUM:-80.0}
     if ! awk -v coverage="$AGENT_COVERAGE" -v minimum="$COVERAGE_MINIMUM" 'BEGIN { exit !(coverage >= minimum) }'; then
         echo "Lab Station agent coverage is below the ${COVERAGE_MINIMUM}% installer test gate: ${AGENT_COVERAGE:-unavailable}%" >&2
         exit 1
@@ -208,9 +254,12 @@ grep -q '^management_port = 2222$' "$CONFIG"
 test "$(stat -c '%a' "$CONFIG")" = 640
 grep -q '^restrict,command="/usr/lib/decentralabs/lab-station/labstation-dispatcher" ssh-ed25519 ' "$KEYS"
 grep -q '^PermitRootLogin no$' /etc/ssh/sshd_config
-test ! -e /etc/ssh/sshd_config.decentralabs-lab-station.sha256
+SSHD_MARKER=/etc/ssh/sshd_config.decentralabs-lab-station.sha256
+test -f "$SSHD_MARKER"
+test "$(stat -c '%a' "$SSHD_MARKER")" = 600
+test "$(sha256sum /etc/ssh/sshd_config | cut -d ' ' -f 1)" = "$(cat "$SSHD_MARKER")"
 test -f /usr/lib/decentralabs/lab-station/labstation-dispatcher
-grep -q "LABSTATION_CONFIG='/etc/decentralabs/lab-station/e2e.toml'" /usr/lib/decentralabs/lab-station/labstation-dispatcher
+grep -q "LABSTATION_CONFIG='/etc/decentralabs/lab-station/e2e-no-fmu.toml'" /usr/lib/decentralabs/lab-station/labstation-dispatcher
 grep -q 'sudo -n --preserve-env=LABSTATION_CONFIG --user=labstationd' /usr/lib/decentralabs/lab-station/labstation-dispatcher
 test "$(stat -c '%a' /etc/sudoers.d/decentralabs-lab-station)" = 440
 grep -q '^labstationd ALL=(root) NOPASSWD:' /etc/sudoers.d/decentralabs-lab-station

@@ -83,6 +83,48 @@ func TestFMUCleanupRejectsSymlinkedTemporaryDirectory(t *testing.T) {
 	}
 }
 
+func TestFMUCleanupRemovesOnlyTemporaryChildrenAndHonorsCancellation(t *testing.T) {
+	root := t.TempDir()
+	temporary := filepath.Join(root, ".tmp")
+	if err := os.Mkdir(temporary, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(temporary, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(temporary, "nested", "partial.fmu"), []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "result.fmu"), []byte("published"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanFMUTemporaryDirectory(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(temporary)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("temporary directory entries = %#v, %v", entries, err)
+	}
+	if result, err := os.ReadFile(filepath.Join(root, "result.fmu")); err != nil || string(result) != "published" {
+		t.Fatalf("cleanup changed a published FMU result: %q, %v", result, err)
+	}
+
+	if err := os.WriteFile(filepath.Join(temporary, "cancelled.tmp"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := cleanFMUTemporaryDirectory(ctx, root); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled cleanup error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(temporary, "cancelled.tmp")); err != nil {
+		t.Fatalf("cancelled cleanup removed work unexpectedly: %v", err)
+	}
+	if err := cleanFMUTemporaryDirectory(context.Background(), filepath.Join(root, "missing")); err != nil {
+		t.Fatalf("missing managed directory should be a no-op: %v", err)
+	}
+}
+
 func TestDecodeRequestRejectsMalformedUnknownTrailingAndOversizedInput(t *testing.T) {
 	tests := map[string][]byte{
 		"malformed": []byte(`{"operation":`),
@@ -169,6 +211,44 @@ func TestExecuteServiceActionUsesOnlyAllowlistedSystemctlArguments(t *testing.T)
 	}
 	if string(logged) != "restart decentralabs-labstation-fmu.service\n" {
 		t.Fatalf("systemctl arguments = %q", logged)
+	}
+}
+
+func TestExecutePowerOperationsUseOnlyExpectedSystemctlVerbs(t *testing.T) {
+	if fileExists("/run/openrc") {
+		t.Skip("systemd command routing is not used on OpenRC hosts")
+	}
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(root, "systemctl.log")
+	fake := filepath.Join(binDir, "systemctl")
+	writeExecutable(t, fake, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_SYSTEMCTL_LOG\"\n")
+	oldSystemctl := systemctlBinary
+	systemctlBinary = fake
+	t.Cleanup(func() { systemctlBinary = oldSystemctl })
+	t.Setenv("PATH", binDir)
+	t.Setenv("TEST_SYSTEMCTL_LOG", logPath)
+	for _, operation := range []struct {
+		name string
+		want string
+	}{
+		{"power-shutdown", "poweroff"},
+		{"power-hibernate", "hibernate"},
+		{"power-reboot", "reboot"},
+	} {
+		if err := executeWithContext(context.Background(), request{Operation: operation.name}); err != nil {
+			t.Fatalf("%s failed: %v", operation.name, err)
+		}
+	}
+	logged, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(logged) != "poweroff\nhibernate\nreboot\n" {
+		t.Fatalf("systemctl power commands = %q", logged)
 	}
 }
 
@@ -338,6 +418,45 @@ func TestSecretStatusProbeChecksMetadataWithoutReadingSecret(t *testing.T) {
 	}
 	if secretConfiguredAt(directory) {
 		t.Fatal("insecure token file permissions were reported as configured")
+	}
+}
+
+func TestSecretStatusRejectsSymlinksAndUnexpectedObjects(t *testing.T) {
+	root := t.TempDir()
+	if secretConfiguredAt(filepath.Join(root, "missing")) {
+		t.Fatal("missing secret directory was reported as configured")
+	}
+	regular := filepath.Join(root, "regular")
+	if err := os.WriteFile(regular, []byte("not a directory"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if secretConfiguredAt(regular) {
+		t.Fatal("regular file was reported as a secret directory")
+	}
+	linkedDir := filepath.Join(root, "linked-dir")
+	if err := os.Symlink(regular, linkedDir); err != nil {
+		t.Fatal(err)
+	}
+	if secretConfiguredAt(linkedDir) {
+		t.Fatal("symlinked secret directory was accepted")
+	}
+
+	directory := filepath.Join(root, "secrets")
+	if err := os.Mkdir(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if secretConfiguredAt(directory) {
+		t.Fatal("directory without a token file was reported as configured")
+	}
+	outside := filepath.Join(root, "outside.env")
+	if err := os.WriteFile(outside, []byte("token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(directory, "fmu-internal-token.env")); err != nil {
+		t.Fatal(err)
+	}
+	if secretConfiguredAt(directory) {
+		t.Fatal("symlinked token file was accepted")
 	}
 }
 

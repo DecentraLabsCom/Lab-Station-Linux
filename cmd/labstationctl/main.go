@@ -146,6 +146,10 @@ func loadApplicationProfileOwnedBy(path string, expectedUID uint32) (application
 }
 
 func launchApplication(profile applicationProfile) error {
+	return launchApplicationAt(profile, "/opt/lab/apps")
+}
+
+func launchApplicationAt(profile applicationProfile, applicationsRoot string) error {
 	// Provider-managed RDP may launch Tiny Desk without a reservation lease.
 	// Dispatcher leases continue to authorize prepare-session and release-session.
 	applications := profile.Applications
@@ -164,7 +168,7 @@ func launchApplication(profile applicationProfile) error {
 			return err
 		}
 	}
-	root, err := filepath.EvalSymlinks("/opt/lab/apps")
+	root, err := filepath.EvalSymlinks(applicationsRoot)
 	if err != nil {
 		return fmt.Errorf("application catalog is unavailable")
 	}
@@ -179,7 +183,11 @@ func launchApplication(profile applicationProfile) error {
 		if command == "" || !filepath.IsAbs(command) || !strings.HasPrefix(filepath.Clean(command), "/opt/lab/apps/") {
 			return fmt.Errorf("application command must be inside /opt/lab/apps")
 		}
-		resolved, resolveErr := filepath.EvalSymlinks(command)
+		logicalRelative, relErr := filepath.Rel("/opt/lab/apps", filepath.Clean(command))
+		if relErr != nil || logicalRelative == "." || logicalRelative == ".." || strings.HasPrefix(logicalRelative, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("application command must be inside /opt/lab/apps")
+		}
+		resolved, resolveErr := filepath.EvalSymlinks(filepath.Join(root, logicalRelative))
 		if resolveErr != nil {
 			return fmt.Errorf("application %s is unavailable", application.ID)
 		}

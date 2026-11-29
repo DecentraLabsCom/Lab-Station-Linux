@@ -34,6 +34,7 @@ var publicKeyPattern = regexp.MustCompile(`^ssh-ed25519 [A-Za-z0-9+/]+={0,2}( [^
 var wakeInterfacePattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,15}$`)
 var fmuCommitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 var fmuSHA256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var detectSetupSupervisor = host.DetectSupervisor
 
 const sharedDirectoryMode = os.FileMode(0o770) | os.ModeSetgid
 
@@ -61,7 +62,7 @@ func Setup(args []string) error {
 	if *wakeInterface != "" && !wakeInterfacePattern.MatchString(*wakeInterface) {
 		return errors.New("--wake-interface must be a valid Linux interface name")
 	}
-	if host.DetectSupervisor() == nil {
+	if detectSetupSupervisor() == nil {
 		return errors.New("setup supports systemd and OpenRC hosts only")
 	}
 	configRoot := "/etc/decentralabs/lab-station"

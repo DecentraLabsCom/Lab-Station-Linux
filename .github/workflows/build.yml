@@ -57,7 +57,7 @@ jobs:
       - name: Run unit tests with race detection and coverage
         env:
           FMU_EXECUTOR_SOURCE: ${{ github.workspace }}/.fmu-executor-source
-        run: go test -race -cover ./...
+        run: sh scripts/check-go-coverage.sh
       - name: Smoke test amd64 and arm64 release bundles
         env:
           FMU_EXECUTOR_SOURCE: ${{ github.workspace }}/.fmu-executor-source

@@ -2,9 +2,12 @@ package agent
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +16,7 @@ import (
 
 	"github.com/decentralabs/lab-station-linux/internal/config"
 	"github.com/decentralabs/lab-station-linux/internal/host"
+	"github.com/decentralabs/lab-station-linux/internal/privileged"
 )
 
 type fakeSupervisor struct {
@@ -35,30 +39,44 @@ func (f fakeSupervisor) ServiceState(unit string) (string, error) {
 func (f fakeSupervisor) ServiceAction(string, string) error { return f.err }
 
 type fakeRuntime struct {
-	supervisor           host.Supervisor
-	interfaces           []map[string]string
-	local                []map[string]any
-	sessionSnapshots     [][]map[string]any
-	sessionSnapshotIndex int
-	remoteSnapshots      [][]map[string]any
-	remoteSnapshotIndex  int
-	remote               []map[string]any
-	sessionsOK           bool
-	wakeOK               bool
-	wakeOn               bool
-	wakeSaved            bool
-	hibernate            bool
-	notifyErr            error
-	notices              []string
-	confirmationErr      error
-	confirmations        []string
-	notifyStarted        chan struct{}
-	notifyRelease        <-chan struct{}
+	supervisor            host.Supervisor
+	interfaces            []map[string]string
+	local                 []map[string]any
+	sessionSnapshots      [][]map[string]any
+	sessionSnapshotIndex  int
+	sessionKnownSnapshots []bool
+	sessionKnownIndex     int
+	remoteSnapshots       [][]map[string]any
+	remoteSnapshotIndex   int
+	remote                []map[string]any
+	sessionsOK            bool
+	wakeOK                bool
+	wakeOn                bool
+	wakeSaved             bool
+	rdpConnected          bool
+	rdpStateKnown         bool
+	hibernate             bool
+	notifyErr             error
+	notices               []string
+	confirmationErr       error
+	confirmations         []string
+	notifyStarted         chan struct{}
+	notifyRelease         <-chan struct{}
 }
 
 func (f *fakeRuntime) Supervisor() host.Supervisor            { return f.supervisor }
 func (f *fakeRuntime) NetworkInterfaces() []map[string]string { return f.interfaces }
 func (f *fakeRuntime) Sessions() ([]map[string]any, []map[string]any, bool) {
+	sessionsOK := f.sessionsOK
+	if len(f.sessionKnownSnapshots) > 0 {
+		index := f.sessionKnownIndex
+		if index >= len(f.sessionKnownSnapshots) {
+			index = len(f.sessionKnownSnapshots) - 1
+		} else if f.sessionKnownIndex < len(f.sessionKnownSnapshots)-1 {
+			f.sessionKnownIndex++
+		}
+		sessionsOK = f.sessionKnownSnapshots[index]
+	}
 	remote := f.remote
 	if len(f.remoteSnapshots) > 0 {
 		index := f.remoteSnapshotIndex
@@ -76,13 +94,11 @@ func (f *fakeRuntime) Sessions() ([]map[string]any, []map[string]any, bool) {
 		} else if f.sessionSnapshotIndex < len(f.sessionSnapshots)-1 {
 			f.sessionSnapshotIndex++
 		}
-		return append([]map[string]any(nil), f.sessionSnapshots[index]...), append([]map[string]any(nil), remote...), f.sessionsOK
+		return append([]map[string]any(nil), f.sessionSnapshots[index]...), append([]map[string]any(nil), remote...), sessionsOK
 	}
-	return append([]map[string]any(nil), f.local...), append([]map[string]any(nil), remote...), f.sessionsOK
+	return append([]map[string]any(nil), f.local...), append([]map[string]any(nil), remote...), sessionsOK
 }
-func (f *fakeRuntime) RDPClientsConnected() (bool, bool) {
-	return false, false
-}
+func (f *fakeRuntime) RDPClientsConnected() (bool, bool)           { return f.rdpConnected, f.rdpStateKnown }
 func (f *fakeRuntime) WakeStatus([]map[string]string) (bool, bool) { return f.wakeOK, f.wakeOn }
 func (f *fakeRuntime) WakePersistent([]map[string]string) bool     { return f.wakeSaved }
 func (f *fakeRuntime) EnergyStatus() host.EnergyStatus {
@@ -368,6 +384,384 @@ func TestStatusSummaryTracksPrimaryCapability(t *testing.T) {
 			}
 			assertPortableStatusContract(t, status, "linux", matrix)
 		})
+	}
+}
+
+func TestArtifactAllowlistUsesLiveStatusAndSessionEventFile(t *testing.T) {
+	runtime := &fakeRuntime{supervisor: fakeSupervisor{name: "systemd"}, sessionsOK: true}
+	a, _ := newTestAgent(t, "hybrid", runtime)
+
+	for _, name := range []string{"status", "heartbeat"} {
+		raw, err := a.Artifact(name)
+		if err != nil {
+			t.Fatalf("Artifact(%q): %v", name, err)
+		}
+		var status map[string]any
+		if err := json.Unmarshal(raw, &status); err != nil || status["schemaVersion"] != "3.0.0" {
+			t.Fatalf("Artifact(%q) did not return current status JSON: %s, %v", name, raw, err)
+		}
+	}
+
+	a.appendEvent(map[string]any{"event": "guarded", "user": "student"})
+	raw, err := a.Artifact("session-events")
+	if err != nil || !strings.Contains(string(raw), `"event":"guarded"`) {
+		t.Fatalf("session-events artifact = %q, %v", raw, err)
+	}
+	if _, err := a.Artifact("unlisted-secret"); err == nil {
+		t.Fatal("Artifact accepted an unlisted path")
+	}
+	if _, err := (&Agent{Config: config.Config{StateDir: filepath.Join(t.TempDir(), "missing")}}).Artifact("session-events"); err == nil {
+		t.Fatal("Artifact hid an unavailable session event file")
+	}
+}
+
+func TestNewIDProducesUniqueFixedWidthHexIdentifiers(t *testing.T) {
+	first, second := newID(), newID()
+	if len(first) != 32 || len(second) != 32 || first == second {
+		t.Fatalf("newID() values = %q and %q; want distinct 32-character IDs", first, second)
+	}
+	if _, err := hex.DecodeString(first); err != nil {
+		t.Fatalf("newID() returned non-hex data: %q", first)
+	}
+}
+
+func TestHostRuntimeUsesSystemFallbackAndAtomicWriteRefusesUnwritableTargets(t *testing.T) {
+	if (&Agent{}).hostRuntime() == nil {
+		t.Fatal("agent without an injected runtime did not use the Linux host runtime")
+	}
+
+	root := t.TempDir()
+	t.Run("temporary path cannot be opened", func(t *testing.T) {
+		path := filepath.Join(root, "blocked")
+		if err := os.Mkdir(path+".tmp", 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := atomicWrite(path, []byte("replacement"), 0o600); err == nil {
+			t.Fatal("atomicWrite accepted a directory at its temporary-file path")
+		}
+	})
+	t.Run("destination cannot be atomically replaced", func(t *testing.T) {
+		path := filepath.Join(root, "directory-target")
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := atomicWrite(path, []byte("replacement"), 0o600); err == nil {
+			t.Fatal("atomicWrite replaced a directory with a regular file")
+		}
+		if info, err := os.Stat(path); err != nil || !info.IsDir() {
+			t.Fatalf("failed atomic replacement changed the destination: info=%v err=%v", info, err)
+		}
+	})
+	unlockState(nil)
+}
+
+func TestShutdownIdleGuardExplainsEveryActiveBlocker(t *testing.T) {
+	cases := []struct {
+		name     string
+		runtime  *fakeRuntime
+		local    bool
+		wantText string
+	}{
+		{name: "unavailable inventory", runtime: &fakeRuntime{sessionsOK: false}, wantText: "session inventory is unavailable"},
+		{name: "invalid inventory entry", runtime: &fakeRuntime{sessionsOK: true, local: []map[string]any{{"kind": "local"}}}, wantText: "session inventory is invalid"},
+		{name: "active user", runtime: &fakeRuntime{sessionsOK: true, remote: []map[string]any{{"kind": "remote", "active": true}}}, wantText: "a user session is active"},
+		{name: "only service sessions", runtime: &fakeRuntime{sessionsOK: true, local: []map[string]any{{"kind": "service", "active": true}}, remote: []map[string]any{{"kind": "management", "active": true}}}},
+		{name: "local mode", runtime: &fakeRuntime{sessionsOK: true}, local: true, wantText: "local mode is active"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			a, _ := newTestAgent(t, "hybrid", testCase.runtime)
+			if testCase.local {
+				if err := os.WriteFile(filepath.Join(a.Config.StateDir, "local-mode.flag"), []byte("active"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := a.shutdownIdleBlockReason(testCase.runtime); got != testCase.wantText {
+				t.Fatalf("shutdown idle block reason = %q, want %q", got, testCase.wantText)
+			}
+		})
+	}
+}
+
+func TestDedicatedReleaseTargetsOnlyActiveNonLabuserLocalSessions(t *testing.T) {
+	sessions := []map[string]any{
+		{"id": "not-local", "kind": "remote", "user": "instructor", "active": true},
+		{"id": "ended", "kind": "local", "user": "instructor", "active": false},
+		{"id": "protected-labuser", "kind": "local", "user": "labuser", "active": true},
+		{"id": "empty-user", "kind": "local", "user": "  ", "active": true},
+		{"id": "instructor", "kind": "local", "user": " instructor ", "active": true},
+		{"id": "unknown-active", "kind": "local", "user": "student"},
+	}
+	targets := dedicatedLocalReleaseTargets(sessions)
+	if len(targets) != 2 || targets[0]["id"] != "instructor" || targets[1]["id"] != "unknown-active" {
+		t.Fatalf("dedicated release targets = %#v", targets)
+	}
+}
+
+func TestAgentStateAndPrivilegedHelpersFailClosedOnUnavailableResources(t *testing.T) {
+	stateDir := t.TempDir()
+	a := &Agent{Config: config.Config{StateDir: stateDir}, secretProbe: func() bool { return true }}
+	if len(a.latestOperation()) != 0 {
+		t.Fatal("missing operation state should be empty")
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "service-state.json"), []byte("not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.latestOperation()) != 0 {
+		t.Fatal("malformed operation state should be ignored")
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "service-state.json"), []byte(`{"command":"release-session","exitCode":0}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.latestOperation()["command"]; got != "release-session" {
+		t.Fatalf("latest operation command = %v", got)
+	}
+	if !a.fmuSecretConfigured() {
+		t.Fatal("configured secret probe was not used")
+	}
+	a.secretProbe = func() bool { return false }
+	if a.fmuSecretConfigured() {
+		t.Fatal("unconfigured secret probe was reported as ready")
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := a.helper(canceled, map[string]any{"operation": "power-shutdown"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("helper did not preserve cancellation before sudo fallback: %v", err)
+	}
+	if err := atomicJSON(filepath.Join(stateDir, "invalid.json"), make(chan int)); err == nil {
+		t.Fatal("atomic JSON write accepted an unmarshalable value")
+	}
+	blocker := filepath.Join(stateDir, "not-a-directory")
+	if err := os.WriteFile(blocker, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWrite(filepath.Join(blocker, "state"), []byte("value"), 0o600); err == nil {
+		t.Fatal("atomic write created state beneath a regular file")
+	}
+	a.rebootMarker = func() bool { return false }
+	if a.rebootRequired() {
+		t.Fatal("configured reboot marker unexpectedly reported a reboot")
+	}
+	a.rebootMarker = func() bool { return true }
+	if !a.rebootRequired() {
+		t.Fatal("configured reboot marker was ignored")
+	}
+
+	for _, testCase := range []struct {
+		name string
+		sup  host.Supervisor
+		want string
+	}{
+		{name: "missing supervisor", want: "unknown"},
+		{name: "failed state query", sup: fakeSupervisor{name: "systemd", err: errors.New("manager unavailable")}, want: "unknown"},
+		{name: "known state", sup: fakeSupervisor{name: "openrc", states: map[string]string{"station": "started"}}, want: "started"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			if got := serviceState(testCase.sup, "station"); got != testCase.want {
+				t.Fatalf("serviceState() = %q, want %q", got, testCase.want)
+			}
+		})
+	}
+	textPath := filepath.Join(stateDir, "text")
+	if err := os.WriteFile(textPath, []byte("  configured\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if fileText(textPath) != "configured" || fileText(filepath.Join(stateDir, "missing")) != "" {
+		t.Fatal("fileText did not trim content or handle a missing file")
+	}
+	if firstValue("", []string{"unused"}) != "unknown" || firstValue("apt", nil) != "apt" {
+		t.Fatal("package manager fallback did not preserve the effective manager")
+	}
+	if got := capabilityIssues(true, "not ready"); len(got) != 0 {
+		t.Fatalf("ready capability issues = %v", got)
+	}
+	if got := capabilityIssues(false, "not ready"); len(got) != 1 || got[0] != "not ready" {
+		t.Fatalf("unready capability issues = %v", got)
+	}
+}
+
+func runPrivilegedHelperContractCases(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		t.Skip("privileged helper fallback integration requires the disposable root test container")
+	}
+	helperPath := "/usr/lib/decentralabs/lab-station/labstation-helper"
+	originalHelper, err := os.ReadFile(helperPath)
+	if err != nil {
+		t.Fatalf("save installed privileged helper wrapper: %v", err)
+	}
+	helperInfo, err := os.Stat(helperPath)
+	if err != nil {
+		t.Fatalf("inspect installed privileged helper wrapper: %v", err)
+	}
+	t.Cleanup(func() { _ = os.WriteFile(helperPath, originalHelper, helperInfo.Mode().Perm()) })
+	if err := os.MkdirAll(filepath.Dir(privileged.SocketPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(privileged.SocketPath); err == nil {
+		t.Fatalf("refusing to replace an existing helper socket at %s", privileged.SocketPath)
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	withSocketResponse := func(response string, call func()) {
+		t.Helper()
+		listener, err := net.Listen("unix", privileged.SocketPath)
+		if err != nil {
+			t.Fatalf("listen for privileged helper request: %v", err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			conn, err := listener.Accept()
+			if err != nil {
+				done <- err
+				return
+			}
+			defer conn.Close()
+			if _, err := io.ReadAll(conn); err != nil {
+				done <- err
+				return
+			}
+			_, err = io.WriteString(conn, response+"\n")
+			done <- err
+		}()
+		call()
+		_ = listener.Close()
+		_ = os.Remove(privileged.SocketPath)
+		if err := <-done; err != nil {
+			t.Fatalf("serve privileged helper response: %v", err)
+		}
+	}
+
+	a := &Agent{}
+	withSocketResponse(`{"ok":true}`, func() {
+		if err := a.helper(context.Background(), map[string]any{"operation": "power-shutdown"}); err != nil {
+			t.Fatalf("connected helper request failed: %v", err)
+		}
+	})
+	withSocketResponse(`{"ok":false,"error":"policy denied"}`, func() {
+		if err := a.helper(context.Background(), map[string]any{"operation": "power-shutdown"}); err == nil || err.Error() != "policy denied" {
+			t.Fatalf("connected helper rejection was not preserved: %v", err)
+		}
+	})
+	withSocketResponse(`{"ok":true,"output":{"configured":true}}`, func() {
+		if !a.fmuSecretConfigured() {
+			t.Fatal("connected secret-status response was not decoded")
+		}
+	})
+	withSocketResponse(`{"ok":true,"output":{"configured":"yes"}}`, func() {
+		if a.fmuSecretConfigured() {
+			t.Fatal("malformed connected secret-status output was accepted")
+		}
+	})
+
+	fallback := "#!/bin/sh\nrequest=$(cat)\ncase \"$request\" in *secret-status*) printf '{\"configured\":true}\\n' ;; *) printf '{\"ok\":true}\\n' ;; esac\n"
+	if err := os.WriteFile(helperPath, []byte(fallback), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.helper(context.Background(), map[string]any{"operation": "power-shutdown"}); err != nil {
+		t.Fatalf("sudo helper fallback failed after the socket was unavailable: %v", err)
+	}
+	if !a.fmuSecretConfigured() {
+		t.Fatal("sudo secret-status fallback was not decoded")
+	}
+	denied := "#!/bin/sh\necho 'synthetic helper denial' >&2\nexit 7\n"
+	if err := os.WriteFile(helperPath, []byte(denied), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.helper(context.Background(), map[string]any{"operation": "power-shutdown"}); err == nil || !strings.Contains(err.Error(), "sudo fallback failed: synthetic helper denial") {
+		t.Fatalf("sudo fallback denial did not include its diagnostic: %v", err)
+	}
+	if a.fmuSecretConfigured() {
+		t.Fatal("secret-status fallback accepted a failed helper")
+	}
+}
+
+func TestApplicationCatalogAvailabilityAndHashesInstalledPrograms(t *testing.T) {
+	if os.Getenv("LABSTATION_SETUP_E2E") != "1" {
+		t.Skip("uses the disposable root-owned /opt/lab/apps installation tree")
+	}
+	requireSetupRoot(t)
+	appRoot := filepath.Join("/opt/lab/apps", "coverage-probe-"+newID())
+	if err := os.MkdirAll(appRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(appRoot) })
+	firstCommand := filepath.Join(appRoot, "water-tank")
+	secondCommand := filepath.Join(appRoot, "thermostat")
+	for path, contents := range map[string]string{
+		firstCommand:  "#!/bin/sh\necho tank\n",
+		secondCommand: "#!/bin/sh\necho thermostat\n",
+	} {
+		if err := os.WriteFile(path, []byte(contents), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := config.Defaults()
+	cfg.Profile = "hybrid"
+	cfg.SourcePath = filepath.Join(t.TempDir(), "station.toml")
+	if err := os.WriteFile(cfg.SourcePath, []byte("profile = hybrid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Applications = []config.ApplicationLaunch{
+		{ID: "water-tank", Command: firstCommand},
+		{ID: "thermostat", Command: secondCommand},
+	}
+	a := &Agent{Config: cfg}
+	if !a.applicationAvailable() {
+		t.Fatal("valid installed application catalog was reported unavailable")
+	}
+	firstHash := a.applicationHash()
+	firstConfigHash := a.configurationHash()
+	if firstHash == "" || firstConfigHash == "" {
+		t.Fatal("valid installed programs did not produce application and config hashes")
+	}
+	if err := os.WriteFile(secondCommand, []byte("#!/bin/sh\necho updated\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if secondHash := a.applicationHash(); secondHash == firstHash {
+		t.Fatal("application hash did not change after an installed executable changed")
+	}
+	if secondConfigHash := a.configurationHash(); secondConfigHash == firstConfigHash {
+		t.Fatal("configuration hash did not bind the installed application hash")
+	}
+
+	cfg.Applications[1].ID = cfg.Applications[0].ID
+	a.Config = cfg
+	if a.applicationAvailable() || a.applicationHash() != "" {
+		t.Fatal("duplicate application IDs were treated as an available catalog")
+	}
+	cfg.Applications = nil
+	cfg.Application.Command = firstCommand
+	a.Config = cfg
+	if !a.applicationAvailable() || a.applicationHash() == "" {
+		t.Fatal("single-application installations should remain available and hashable")
+	}
+	cfg.Application.Command = "/usr/bin/bash"
+	a.Config = cfg
+	if a.applicationAvailable() {
+		t.Fatal("shell commands must not be exposed as catalog applications")
+	}
+	shellCommand := filepath.Join(appRoot, "bash")
+	if err := os.WriteFile(shellCommand, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Application.Command = shellCommand
+	a.Config = cfg
+	if applicationPathAvailable(shellCommand) {
+		t.Fatal("an installed shell was accepted as a catalog application")
+	}
+	outside := filepath.Join(t.TempDir(), "outside-app")
+	if err := os.WriteFile(outside, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	escape := filepath.Join(appRoot, "escape")
+	if err := os.Symlink(outside, escape); err != nil {
+		t.Fatal(err)
+	}
+	if applicationPathAvailable(escape) {
+		t.Fatal("application symlink escaping /opt/lab/apps was accepted")
 	}
 }
 
@@ -711,6 +1105,60 @@ func TestReleaseTerminatesOnlyTinyDeskAndNeverRebootsWhileLocalUsersRemain(t *te
 	}
 }
 
+func TestReleaseRejectsUncertainSessionsAndRDPStateBeforeCleanup(t *testing.T) {
+	remoteLabUser := map[string]any{"id": "rdp-1", "user": "labuser", "type": "x11", "remote": true, "seat": ""}
+	cases := []struct {
+		name      string
+		profile   string
+		args      []string
+		runtime   *fakeRuntime
+		cancel    bool
+		localMode bool
+		operator  bool
+		wantCode  string
+	}{
+		{name: "FMU-only profile", profile: "fmu-only", runtime: &fakeRuntime{sessionsOK: true}, wantCode: "STATION_PROFILE_UNSUPPORTED"},
+		{name: "protect flag rejects values", profile: "hybrid", args: []string{"--protect-local-sessions=true"}, runtime: &fakeRuntime{sessionsOK: true}, wantCode: "STATION_COMMAND_REJECTED"},
+		{name: "reboot flag rejects unknown values", profile: "hybrid", args: []string{"--reboot=maybe"}, runtime: &fakeRuntime{sessionsOK: true}, wantCode: "STATION_COMMAND_REJECTED"},
+		{name: "reboot timeout requires value", profile: "hybrid", args: []string{"--reboot-timeout"}, runtime: &fakeRuntime{sessionsOK: true}, wantCode: "STATION_COMMAND_REJECTED"},
+		{name: "reboot timeout rejects non-number", profile: "hybrid", args: []string{"--reboot-timeout=later"}, runtime: &fakeRuntime{sessionsOK: true}, wantCode: "STATION_COMMAND_REJECTED"},
+		{name: "reboot timeout is bounded", profile: "hybrid", args: []string{"--reboot-timeout=31"}, runtime: &fakeRuntime{sessionsOK: true}, wantCode: "STATION_COMMAND_REJECTED"},
+		{name: "session inventory unavailable", profile: "hybrid", runtime: &fakeRuntime{sessionsOK: false}, wantCode: "STATION_SESSION_QUERY_FAILED"},
+		{name: "local mode protects automatic release", profile: "hybrid", args: []string{"--protect-local-sessions"}, runtime: &fakeRuntime{sessionsOK: true}, localMode: true, wantCode: "STATION_LOCAL_MODE_ACTIVE"},
+		{name: "active local user protects automatic release", profile: "hybrid", args: []string{"--protect-local-sessions"}, runtime: &fakeRuntime{sessionsOK: true, local: []map[string]any{{"id": "seat-1", "user": "teacher", "kind": "local", "active": true}}}, wantCode: "STATION_RELEASE_PROTECTED_SESSION_ACTIVE"},
+		{name: "unknown RDP state blocks conditional release", profile: "hybrid", args: []string{"--require-rdp-disconnected"}, runtime: &fakeRuntime{sessionsOK: true}, wantCode: "STATION_RDP_CLIENT_STATE_UNKNOWN"},
+		{name: "connected RDP client blocks conditional release", profile: "hybrid", args: []string{"--require-rdp-disconnected"}, runtime: &fakeRuntime{sessionsOK: true, rdpConnected: true, rdpStateKnown: true}, wantCode: "STATION_RDP_CLIENT_CONNECTED"},
+		{name: "administrative release protects remote LABUSER", profile: "hybrid", runtime: &fakeRuntime{sessionsOK: true, remote: []map[string]any{remoteLabUser}}, operator: true, wantCode: "STATION_REMOTE_SESSION_ACTIVE"},
+		{name: "canceled release stops before session query", profile: "hybrid", runtime: &fakeRuntime{sessionsOK: true}, cancel: true, wantCode: "STATION_OPERATION_CANCELLED"},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			runtime := testCase.runtime
+			a, calls := newTestAgent(t, testCase.profile, runtime)
+			if testCase.localMode {
+				if err := os.WriteFile(filepath.Join(a.Config.StateDir, "local-mode.flag"), []byte("active"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx := context.Background()
+			if testCase.cancel {
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = canceled
+			}
+			var result Result
+			if testCase.operator {
+				result = a.ExecuteOperator(ctx, "release-safety", "release-session", testCase.args)
+			} else {
+				result = a.Execute(ctx, "release-safety", "release-session", testCase.args)
+			}
+			if result.ExitCode != 2 || result.Metadata["code"] != testCase.wantCode || len(*calls) != 0 {
+				t.Fatalf("unsafe release was not rejected before cleanup: result=%#v helper=%#v", result, *calls)
+			}
+		})
+	}
+}
+
 func TestReleaseCleansFMUExecutorAfterTerminatingTinyDesk(t *testing.T) {
 	runtime := &fakeRuntime{
 		supervisor: fakeSupervisor{name: "systemd"},
@@ -753,6 +1201,142 @@ func TestReleaseFMUCleanupFailureBlocksRebootAndRequiresRecovery(t *testing.T) {
 	}
 }
 
+func TestReleaseRevalidatesDedicatedLocalSessionsAndReportsRecoveryState(t *testing.T) {
+	teacher := map[string]any{"id": "seat-1", "user": "teacher", "kind": "local", "active": true}
+	changedTeacher := map[string]any{"id": "seat-2", "user": "teacher", "kind": "local", "active": true}
+	cases := []struct {
+		name             string
+		runtime          *fakeRuntime
+		failTermination  bool
+		signOutOnFailure bool
+		wantCode         string
+		wantRetryable    bool
+		wantClosedLocal  int
+	}{
+		{
+			name:             "session exits despite helper reporting an error",
+			runtime:          &fakeRuntime{local: []map[string]any{teacher}, sessionsOK: true},
+			failTermination:  true,
+			signOutOnFailure: true,
+			wantClosedLocal:  1,
+		},
+		{
+			name:            "active session remains after termination failure",
+			runtime:         &fakeRuntime{local: []map[string]any{teacher}, sessionsOK: true},
+			failTermination: true,
+			wantCode:        "STATION_SESSION_TERMINATION_FAILED",
+			wantRetryable:   true,
+		},
+		{
+			name: "session inventory changes during termination",
+			runtime: &fakeRuntime{
+				sessionSnapshots: [][]map[string]any{{teacher}, {teacher}, {changedTeacher}},
+				sessionsOK:       true,
+			},
+			wantCode:      "STATION_SESSION_CHANGED",
+			wantRetryable: true,
+		},
+		{
+			name: "session inventory becomes unknown before termination",
+			runtime: &fakeRuntime{
+				sessionSnapshots:      [][]map[string]any{{teacher}, {teacher}, {teacher}},
+				sessionKnownSnapshots: []bool{true, true, false},
+				sessionsOK:            true,
+			},
+			wantCode:      "STATION_SESSION_QUERY_FAILED",
+			wantRetryable: true,
+		},
+		{
+			name: "session inventory becomes unknown after logout",
+			runtime: &fakeRuntime{
+				local:                 []map[string]any{teacher},
+				sessionKnownSnapshots: []bool{true, true, true, false},
+				sessionsOK:            true,
+			},
+			wantCode:        "STATION_SESSION_QUERY_FAILED",
+			wantRetryable:   true,
+			wantClosedLocal: 1,
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			a, _ := newTestAgent(t, "dedicated", testCase.runtime)
+			if testCase.failTermination {
+				baseHelper := a.runHelper
+				a.runHelper = func(ctx context.Context, request []byte) error {
+					var operation map[string]any
+					if err := json.Unmarshal(request, &operation); err != nil {
+						return err
+					}
+					if operation["operation"] == "terminate-session" {
+						if testCase.signOutOnFailure {
+							_ = baseHelper(ctx, request)
+						}
+						return errors.New("synthetic termination failure")
+					}
+					return baseHelper(ctx, request)
+				}
+			}
+			result := a.Execute(context.Background(), "release-session-snapshot", "release-session", nil)
+			if testCase.wantCode == "" {
+				if result.ExitCode != 0 || result.Metadata["closedLocalSessions"] != testCase.wantClosedLocal {
+					t.Fatalf("Release should count the session that logged out during helper failure: %#v", result)
+				}
+				return
+			}
+			if result.ExitCode != 2 || result.Metadata["code"] != testCase.wantCode || result.Metadata["retryable"] != testCase.wantRetryable || result.Metadata["closedLocalSessions"] != testCase.wantClosedLocal {
+				t.Fatalf("Release did not report the latest local session state: %#v", result)
+			}
+		})
+	}
+}
+
+func TestReleaseReportsDeferredRebootOutcomesAndTimeout(t *testing.T) {
+	t.Run("timeout metadata without reboot request", func(t *testing.T) {
+		runtime := &fakeRuntime{sessionsOK: true}
+		a, _ := newTestAgent(t, "hybrid", runtime)
+		result := a.Execute(context.Background(), "release-timeout-metadata", "release-session", []string{"--reboot-timeout=5"})
+		if result.ExitCode != 0 || result.Metadata["rebootTimeout"] != 5 || result.Metadata["rebootRequested"] != false {
+			t.Fatalf("timeout metadata was not preserved when reboot was not requested: %#v", result)
+		}
+	})
+
+	t.Run("canceled wait for an active local user", func(t *testing.T) {
+		runtime := &fakeRuntime{local: []map[string]any{{"id": "seat-1", "user": "teacher", "kind": "local", "active": true}}, sessionsOK: true}
+		a, _ := newTestAgent(t, "hybrid", runtime)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		a.cleanFMUExecutorStateOverride = func(context.Context) error {
+			cancel()
+			return nil
+		}
+		result := a.Execute(ctx, "release-reboot-cancel", "release-session", []string{"--reboot", "--reboot-timeout=5"})
+		if result.ExitCode != 1 || result.Metadata["rebootDeferred"] != true || result.Metadata["rebootReason"] != "reboot wait cancelled" {
+			t.Fatalf("canceled reboot wait was not reported as deferred: %#v", result)
+		}
+	})
+
+	t.Run("reboot helper failure", func(t *testing.T) {
+		runtime := &fakeRuntime{sessionsOK: true}
+		a, _ := newTestAgent(t, "hybrid", runtime)
+		baseHelper := a.runHelper
+		a.runHelper = func(ctx context.Context, request []byte) error {
+			var operation map[string]any
+			if err := json.Unmarshal(request, &operation); err != nil {
+				return err
+			}
+			if operation["operation"] == "power-reboot" {
+				return errors.New("synthetic reboot helper failure")
+			}
+			return baseHelper(ctx, request)
+		}
+		result := a.Execute(context.Background(), "release-reboot-failure", "release-session", []string{"--reboot"})
+		if result.ExitCode != 1 || result.Metadata["rebootDeferred"] != true || result.Metadata["rebootReason"] != "reboot request failed" {
+			t.Fatalf("reboot helper failure was not reported as deferred: %#v", result)
+		}
+	})
+}
+
 func TestPowerHonorsWakeRequirementAndHibernateCapability(t *testing.T) {
 	vector := loadPortableParityMatrix(t).Power
 	if vector.Action != "shutdown" || !vector.RequireWake || vector.Expected != "blocked" {
@@ -788,6 +1372,41 @@ func TestPowerWarningsWhenWakeIsNotReadyButDoesNotRequireIt(t *testing.T) {
 	}
 	if len(*calls) != 1 || (*calls)[0]["operation"] != "power-shutdown" {
 		t.Fatalf("non-required WoL warning should still dispatch the shutdown action: %#v", *calls)
+	}
+}
+
+func TestPowerIdleRequirementBlocksUsersAndRevalidatesAfterDelay(t *testing.T) {
+	activeSession := []map[string]any{{"id": "seat-1", "kind": "local", "user": "teacher", "active": true}}
+	for _, testCase := range []struct {
+		name    string
+		runtime *fakeRuntime
+		args    []string
+		want    string
+	}{
+		{name: "active user blocks shutdown", runtime: &fakeRuntime{sessionsOK: true, local: activeSession}, args: []string{"shutdown", "--require-idle"}, want: "STATION_SHUTDOWN_BLOCKED"},
+		{name: "unknown inventory blocks shutdown", runtime: &fakeRuntime{sessionsOK: false}, args: []string{"shutdown", "--require-idle"}, want: "STATION_SHUTDOWN_BLOCKED"},
+		{name: "idle-only option rejects reboot", runtime: &fakeRuntime{sessionsOK: true}, args: []string{"reboot", "--require-idle"}, want: "STATION_COMMAND_REJECTED"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			a, calls := newTestAgent(t, "dedicated", testCase.runtime)
+			result := a.Execute(context.Background(), "power-idle", "power", testCase.args)
+			if result.ExitCode != 2 || result.Metadata["code"] != testCase.want || len(*calls) != 0 {
+				t.Fatalf("power request did not fail closed: result=%#v helper=%#v", result, *calls)
+			}
+		})
+	}
+
+	runtime := &fakeRuntime{
+		sessionsOK: true,
+		sessionSnapshots: [][]map[string]any{
+			{},
+			activeSession,
+		},
+	}
+	a, calls := newTestAgent(t, "dedicated", runtime)
+	result := a.Execute(context.Background(), "power-idle-race", "power", []string{"shutdown", "--require-idle", "--delay=1"})
+	if result.ExitCode != 2 || result.Metadata["code"] != "STATION_SHUTDOWN_BLOCKED" || len(*calls) != 0 {
+		t.Fatalf("power did not recheck sessions after its delay: result=%#v helper=%#v", result, *calls)
 	}
 }
 
@@ -853,6 +1472,53 @@ func TestRecoveryDefersForActiveUsersAndRemovesCooldownRecordOnHelperFailure(t *
 	}
 }
 
+func TestRecoveryValidatesOptionsAndRecordsSuccessfulForcedRequest(t *testing.T) {
+	for _, args := range [][]string{
+		{"--reason="},
+		{"--reason=" + strings.Repeat("x", 129)},
+		{"--timeout=later"},
+		{"--timeout=31"},
+		{"--unknown=value"},
+		{"bare-option"},
+	} {
+		t.Run(strings.Join(args, "/"), func(t *testing.T) {
+			runtime := &fakeRuntime{sessionsOK: true}
+			a, calls := newTestAgent(t, "hybrid", runtime)
+			a.rebootMarker = func() bool { return true }
+			result := a.Execute(context.Background(), "recovery-invalid-options", "recovery reboot-if-needed", args)
+			if result.ExitCode != 2 || result.Metadata["code"] != "STATION_COMMAND_REJECTED" || len(*calls) != 0 {
+				t.Fatalf("recovery did not reject malformed options before dispatch: %#v", result)
+			}
+		})
+	}
+
+	runtime := &fakeRuntime{sessionsOK: true}
+	a, calls := newTestAgent(t, "hybrid", runtime)
+	a.rebootMarker = func() bool { return true }
+	result := a.Execute(context.Background(), "recovery-forced", "recovery reboot-if-needed", []string{"--force", "--reason=kernel update", "--timeout=10"})
+	if result.ExitCode != 0 || result.Metadata["rebootRequested"] != true || result.Metadata["reason"] != "kernel update" || result.Metadata["forced"] != true || len(*calls) != 1 || (*calls)[0]["operation"] != "power-reboot" {
+		t.Fatalf("valid forced recovery was not recorded and dispatched: %#v calls=%#v", result, *calls)
+	}
+	if _, err := os.Stat(filepath.Join(a.Config.StateDir, "recovery-last.json")); err != nil {
+		t.Fatalf("successful recovery did not preserve its cooldown record: %v", err)
+	}
+}
+
+func TestRecoveryWaitCancellationLeavesNoRebootRequest(t *testing.T) {
+	runtime := &fakeRuntime{
+		local:      []map[string]any{{"id": "seat-1", "user": "teacher", "kind": "local", "active": true}},
+		sessionsOK: true,
+	}
+	a, calls := newTestAgent(t, "hybrid", runtime)
+	a.rebootMarker = func() bool { return true }
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	result := a.Execute(ctx, "recovery-wait-canceled", "recovery reboot-if-needed", []string{"--timeout=5"})
+	if result.ExitCode != 1 || result.Metadata["reason"] != "recovery wait cancelled" || len(*calls) != 0 {
+		t.Fatalf("canceled recovery wait was not deferred without rebooting: %#v", result)
+	}
+}
+
 func TestServiceAndFmuActionsMapSupervisorNamesAndFailClosed(t *testing.T) {
 	runtime := &fakeRuntime{supervisor: fakeSupervisor{name: "openrc", states: map[string]string{"decentralabs-labstation": "started", "decentralabs-labstation-fmu": "stopped"}}, sessionsOK: true}
 	a, calls := newTestAgent(t, "fmu-only", runtime)
@@ -869,6 +1535,35 @@ func TestServiceAndFmuActionsMapSupervisorNamesAndFailClosed(t *testing.T) {
 	if unavailable.ExitCode != 2 || unavailable.Metadata["code"] != "STATION_SERVICE_UNAVAILABLE" {
 		t.Fatalf("missing service manager must be an error: %#v", unavailable)
 	}
+}
+
+func TestFmuStatusAndActionFailuresRemainVisible(t *testing.T) {
+	t.Run("missing supervisor", func(t *testing.T) {
+		a, _ := newTestAgent(t, "fmu-only", &fakeRuntime{sessionsOK: true})
+		result := a.Execute(context.Background(), "fmu-no-supervisor", "fmu-executor", []string{"status"})
+		if result.ExitCode != 2 || !strings.Contains(result.Stderr, "service supervisor unavailable") {
+			t.Fatalf("missing FMU supervisor was not surfaced: %#v", result)
+		}
+	})
+
+	t.Run("service state query failure", func(t *testing.T) {
+		runtime := &fakeRuntime{supervisor: fakeSupervisor{name: "systemd", err: errors.New("manager unavailable")}, sessionsOK: true}
+		a, _ := newTestAgent(t, "fmu-only", runtime)
+		result := a.Execute(context.Background(), "fmu-status-failed", "fmu-executor", []string{"status"})
+		if result.ExitCode != 1 || result.Stdout != "unknown" || !strings.Contains(result.Stderr, "manager unavailable") || result.Metadata["backend"] != "systemd" {
+			t.Fatalf("FMU service state query failure was hidden: %#v", result)
+		}
+	})
+
+	t.Run("privileged action failure", func(t *testing.T) {
+		runtime := &fakeRuntime{supervisor: fakeSupervisor{name: "systemd"}, sessionsOK: true}
+		a, _ := newTestAgent(t, "fmu-only", runtime)
+		a.runHelper = func(context.Context, []byte) error { return errors.New("helper unavailable") }
+		result := a.Execute(context.Background(), "fmu-start-failed", "fmu-executor", []string{"start"})
+		if result.ExitCode != 2 || !strings.Contains(result.Stderr, "FMU Executor action failed") || result.Metadata["backend"] != "systemd" {
+			t.Fatalf("failed FMU action did not expose its service error: %#v", result)
+		}
+	})
 }
 
 func TestArtifactsAreAllowlistedAndHeartbeatsCanBeSynthesized(t *testing.T) {

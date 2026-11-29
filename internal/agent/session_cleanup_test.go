@@ -102,3 +102,54 @@ func TestTinyDeskCleanupRejectsSymlinkedWorkDirectoryWithoutTouchingTarget(t *te
 		t.Fatalf("Tiny Desk cleanup changed data outside its work directory: contents=%q err=%v", contents, err)
 	}
 }
+
+func TestTinyDeskCleanupAllowsAbsentEphemeralCategoriesAndRejectsUnsafeRoots(t *testing.T) {
+	managedRoot := t.TempDir()
+	workHome := filepath.Join(managedRoot, "tiny-desk-home")
+	if err := os.Mkdir(workHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanTinyDeskWorkingDataAt(workHome, managedRoot); err != nil {
+		t.Fatalf("cleanup should tolerate categories that have never been created: %v", err)
+	}
+	if err := cleanTinyDeskWorkingDataAt(filepath.Join(managedRoot, "other"), managedRoot); err == nil {
+		t.Fatal("cleanup accepted a path outside the fixed Tiny Desk work home")
+	}
+	if err := cleanTinyDeskWorkingDataAt(filepath.Join(managedRoot, "missing", "tiny-desk-home"), filepath.Join(managedRoot, "missing")); err == nil {
+		t.Fatal("cleanup accepted a work home that does not exist")
+	}
+	if err := os.Remove(workHome); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(workHome, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanTinyDeskWorkingDataAt(workHome, managedRoot); err == nil {
+		t.Fatal("cleanup accepted a regular file as its root")
+	}
+}
+
+func TestResolveManagedCleanupPathRejectsTraversalAndSymlinkedParents(t *testing.T) {
+	root := t.TempDir()
+	for _, relative := range []string{"", ".", "../outside", filepath.Join("nested", "..", "..", "outside"), filepath.Join(root, "absolute")} {
+		if _, _, err := resolveManagedPath(root, relative); err == nil {
+			t.Errorf("resolveManagedPath(%q) accepted an unsafe relative path", relative)
+		}
+	}
+	if _, exists, err := resolveManagedPath(root, filepath.Join("missing", "file")); err != nil || exists {
+		t.Fatalf("missing cleanup targets should be a no-op: exists=%t err=%v", exists, err)
+	}
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "linked")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := resolveManagedPath(root, filepath.Join("linked", "secret")); err == nil {
+		t.Fatal("cleanup path followed a symlinked parent")
+	}
+	if err := os.WriteFile(filepath.Join(root, "not-a-directory"), []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := resolveManagedPath(root, filepath.Join("not-a-directory", "child")); err == nil {
+		t.Fatal("cleanup path traversed a regular file as a parent")
+	}
+}

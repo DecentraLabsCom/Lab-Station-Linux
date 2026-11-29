@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -93,6 +94,57 @@ func TestQueueRejectsTruncatedJSONAndUnsafeIdsWithoutExecution(t *testing.T) {
 	}
 	if rejected.ExitCode != 2 || rejected.Metadata["code"] != "STATION_COMMAND_REJECTED" {
 		t.Fatalf("truncated request was not rejected: %#v", rejected)
+	}
+}
+
+func TestQueuedRequestProtocolRejectsInvalidEnvelopesAndAllowsReadOnlyV2(t *testing.T) {
+	now := time.Now().UTC()
+	validLease := &LeaseContext{
+		Kind: "reservation", LabID: "lab-1", ReservationKey: "reservation-1", LeaseID: "lease-1",
+		Generation: 1, NotBefore: now.Add(-time.Minute).Format(time.RFC3339Nano), ExpiresAt: now.Add(time.Minute).Format(time.RFC3339Nano),
+	}
+	cases := []struct {
+		name         string
+		request      Request
+		raw          string
+		wantExit     int
+		wantCode     string
+		wantContains string
+	}{
+		{name: "oversized envelope", raw: strings.Repeat(" ", maxDispatcherRequestBytes+1), wantExit: 2, wantCode: "STATION_COMMAND_REJECTED", wantContains: "exceeds dispatcher limit"},
+		{name: "duplicate keys", raw: `{"schemaVersion":1,"schemaVersion":1,"id":"job","operation":"execute","command":"identity"}`, wantExit: 2, wantCode: "STATION_COMMAND_REJECTED", wantContains: "invalid"},
+		{name: "unknown field", raw: `{"schemaVersion":1,"id":"job","operation":"execute","command":"identity","sudo":true}`, wantExit: 2, wantCode: "STATION_COMMAND_REJECTED", wantContains: "invalid"},
+		{name: "unsupported schema", request: Request{SchemaVersion: 3, ID: "job", Operation: "execute", Command: "identity"}, wantExit: 2, wantCode: "STATION_COMMAND_REJECTED", wantContains: "identity"},
+		{name: "operation mismatch", request: Request{SchemaVersion: 1, ID: "job", Operation: "status", Command: "identity"}, wantExit: 2, wantCode: "STATION_COMMAND_REJECTED", wantContains: "identity"},
+		{name: "secret field", request: Request{SchemaVersion: 1, ID: "job", Operation: "execute", Command: "identity", SecretValue: "never-queue-secrets"}, wantExit: 2, wantCode: "STATION_COMMAND_REJECTED", wantContains: "secrets"},
+		{name: "v1 session lifecycle is disallowed", request: Request{SchemaVersion: 1, ID: "job", Operation: "execute", Command: "prepare-session"}, wantExit: 2, wantCode: "STATION_LEASE_REQUIRED", wantContains: "protocol 2"},
+		{name: "v2 mutation requires lease context", request: Request{SchemaVersion: 2, ID: "job", Operation: "execute", Command: "local-mode", Args: []string{"enable"}}, wantExit: 2, wantCode: "STATION_LEASE_CONTEXT_REQUIRED", wantContains: "authorized lease"},
+		{name: "v2 expired lease is rejected", request: Request{
+			SchemaVersion: 2, ID: "job", Operation: "execute", Command: "prepare-session",
+			IssuedAt: now.Add(-2 * time.Minute).Format(time.RFC3339Nano), ExecuteBefore: now.Add(-time.Minute).Format(time.RFC3339Nano), Context: validLease,
+		}, wantExit: 2, wantCode: "STATION_DISPATCHER_DEADLINE_EXPIRED", wantContains: "invalid or expired"},
+		{name: "v2 read-only identity is allowed", request: Request{SchemaVersion: 2, ID: "job", Operation: "execute", Command: "identity"}, wantExit: 0},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			raw := []byte(testCase.raw)
+			if testCase.raw == "" {
+				var err error
+				raw, err = json.Marshal(testCase.request)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			path := filepath.Join(t.TempDir(), "request.json")
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			a, _ := newTestAgent(t, "hybrid", &fakeRuntime{sessionsOK: true})
+			result := a.processQueueRequest(context.Background(), path, "job")
+			if result.ExitCode != testCase.wantExit || testCase.wantCode != "" && result.Metadata["code"] != testCase.wantCode || testCase.wantContains != "" && !strings.Contains(result.Message, testCase.wantContains) {
+				t.Fatalf("queued request result = %#v, want exit=%d code=%q message containing %q", result, testCase.wantExit, testCase.wantCode, testCase.wantContains)
+			}
+		})
 	}
 }
 

@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -18,6 +20,103 @@ func decodeResult(t *testing.T, raw []byte) Result {
 		t.Fatalf("invalid dispatcher JSON %q: %v", raw, err)
 	}
 	return result
+}
+
+func runServeDispatcher(t *testing.T, configPath string) ([]byte, error) {
+	t.Helper()
+	directory := t.TempDir()
+	inputPath := filepath.Join(directory, "stdin.json")
+	outputPath := filepath.Join(directory, "stdout.json")
+	request := `{"schemaVersion":1,"id":"serve-1","operation":"execute","command":"identity","args":[]}`
+	if err := os.WriteFile(inputPath, []byte(request), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input, err := os.Open(inputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := os.Create(outputPath)
+	if err != nil {
+		_ = input.Close()
+		t.Fatal(err)
+	}
+	previousInput, previousOutput := os.Stdin, os.Stdout
+	os.Stdin, os.Stdout = input, output
+	t.Setenv("LABSTATION_CONFIG", configPath)
+	dispatchErr := ServeDispatcher()
+	os.Stdin, os.Stdout = previousInput, previousOutput
+	if err := input.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := output.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw, dispatchErr
+}
+
+func TestServeDispatcherUsesConfiguredAndFallbackConfigSafely(t *testing.T) {
+	missingPath := filepath.Join(t.TempDir(), "missing.toml")
+	if cfg, err := loadConfigWithFallback(missingPath); err != nil || cfg.Profile != "dedicated" || cfg.Name == "" {
+		t.Fatalf("missing config did not use safe defaults: %#v, %v", cfg, err)
+	}
+	invalidPath := filepath.Join(t.TempDir(), "invalid.toml")
+	if err := os.WriteFile(invalidPath, []byte("profile = [broken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := loadConfigWithFallback(invalidPath); err == nil || cfg.Profile != "dedicated" {
+		t.Fatalf("invalid config did not fail closed: %#v, %v", cfg, err)
+	}
+
+	for _, testCase := range []struct {
+		name        string
+		config      string
+		wantHost    string
+		wantFailure bool
+	}{
+		{name: "missing config fallback", config: missingPath},
+		{name: "configured profile", config: func() string {
+			path := filepath.Join(t.TempDir(), "station.toml")
+			if err := os.WriteFile(path, []byte("[station]\nname = \"dispatcher-test-host\"\nprofile = \"hybrid\"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}(), wantHost: "dispatcher-test-host"},
+		{name: "invalid config", config: func() string {
+			path := filepath.Join(t.TempDir(), "invalid.toml")
+			if err := os.WriteFile(path, []byte("profile = [broken\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}(), wantFailure: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			raw, err := runServeDispatcher(t, testCase.config)
+			if testCase.wantFailure {
+				if err == nil {
+					t.Fatal("dispatcher started with an invalid existing config")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ServeDispatcher(): %v", err)
+			}
+			result := decodeResult(t, raw)
+			if result.ExitCode != 0 {
+				t.Fatalf("identity request failed: %#v", result)
+			}
+			var identity map[string]any
+			if err := json.Unmarshal([]byte(result.Stdout), &identity); err != nil {
+				t.Fatal(err)
+			}
+			if testCase.wantHost != "" && identity["host"] != testCase.wantHost {
+				t.Fatalf("dispatcher used host %v, want %q", identity["host"], testCase.wantHost)
+			}
+		})
+	}
 }
 
 func TestDispatchRejectsMalformedUnknownAndMultiObjectRequests(t *testing.T) {
@@ -46,6 +145,47 @@ func TestDispatchRejectsMalformedUnknownAndMultiObjectRequests(t *testing.T) {
 		})
 	}
 }
+
+func TestJSONValidationAndResultWritingCoverBoundaryFailures(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		raw  string
+		bad  bool
+	}{
+		{name: "nested objects and arrays", raw: `{"items":[{"id":1},{"id":2}]}`},
+		{name: "duplicate nested key", raw: `{"items":[{"id":1,"id":2}]}`, bad: true},
+		{name: "trailing second value", raw: `{} {}`, bad: true},
+		{name: "malformed object", raw: `{"items":[}`, bad: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := RejectDuplicateJSONKeys([]byte(test.raw))
+			if test.bad && err == nil {
+				t.Fatal("invalid JSON input was accepted")
+			}
+			if !test.bad && err != nil {
+				t.Fatalf("valid JSON input was rejected: %v", err)
+			}
+		})
+	}
+
+	var output bytes.Buffer
+	if err := writeJSONResult(&output, Result{ID: "large-result", Command: "identity", Stdout: strings.Repeat("x", maxDispatcherResponseBytes)}); err != nil {
+		t.Fatalf("bounded result serialization: %v", err)
+	}
+	bounded := decodeResult(t, output.Bytes())
+	if bounded.ExitCode != 2 || bounded.Metadata["code"] != "STATION_OUTPUT_LIMIT" {
+		t.Fatalf("oversized result was not replaced with the output-limit envelope: %#v", bounded)
+	}
+
+	writerErr := errors.New("client disconnected")
+	if err := writeJSONResult(failingResultWriter{err: writerErr}, Result{ID: "result-1"}); !errors.Is(err, writerErr) {
+		t.Fatalf("result writer error = %v, want client disconnect", err)
+	}
+}
+
+type failingResultWriter struct{ err error }
+
+func (w failingResultWriter) Write([]byte) (int, error) { return 0, w.err }
 
 func TestDispatchRunsIdentityAndReturnsOneContractEnvelope(t *testing.T) {
 	cfg := config.Defaults()

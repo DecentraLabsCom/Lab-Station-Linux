@@ -238,10 +238,8 @@ func exchangeWithPrivilegedHandler(t *testing.T, username, request string) socke
 	if err != nil {
 		t.Fatal(err)
 	}
-	if username != "labstation-ops" {
-		if _, err := io.WriteString(client, request+"\n"); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := io.WriteString(client, request+"\n"); err != nil {
+		t.Fatal(err)
 	}
 	if err := client.CloseWrite(); err != nil {
 		t.Fatal(err)

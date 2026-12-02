@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"os/user"
@@ -21,6 +22,19 @@ func requireSetupRoot(t *testing.T) {
 	t.Helper()
 	if os.Geteuid() != 0 {
 		t.Skip("installer file ownership checks require root; production setup runs as root")
+	}
+}
+
+func TestSystemIDAsIntRejectsValuesOutsideSignedChownRange(t *testing.T) {
+	for _, value := range []uint32{0, 1, math.MaxInt32} {
+		converted, err := systemIDAsInt(value)
+		if err != nil || converted != int(value) {
+			t.Errorf("systemIDAsInt(%d) = (%d, %v), want (%d, nil)", value, converted, err, int(value))
+		}
+	}
+
+	if _, err := systemIDAsInt(math.MaxInt32 + 1); err == nil {
+		t.Fatal("systemIDAsInt accepted an ID that overflows a signed 32-bit chown argument")
 	}
 }
 

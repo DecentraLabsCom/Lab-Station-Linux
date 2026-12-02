@@ -827,6 +827,10 @@ func ensureStationLogFile(logDir string) error {
 	if group == 0 {
 		return errors.New("labstation group is unavailable for the station log")
 	}
+	uid, err := systemIDAsInt(daemon.uid)
+	if err != nil {
+		return fmt.Errorf("station log uid is invalid: %w", err)
+	}
 	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_APPEND|syscall.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0640)
 	if err != nil {
 		return fmt.Errorf("unable to prepare station log: %w", err)
@@ -844,7 +848,7 @@ func ensureStationLogFile(logDir string) error {
 	if !info.Mode().IsRegular() {
 		return errors.New("station log path must be a regular file")
 	}
-	if err := file.Chown(int(daemon.uid), group); err != nil {
+	if err := file.Chown(uid, group); err != nil {
 		return fmt.Errorf("unable to set station log ownership: %w", err)
 	}
 	if err := file.Chmod(0640); err != nil {
@@ -1276,6 +1280,13 @@ const (
 )
 
 type accountIDs struct{ uid, gid uint32 }
+
+func systemIDAsInt(id uint32) (int, error) {
+	if id > math.MaxInt32 {
+		return 0, errors.New("system ID exceeds the supported range")
+	}
+	return int(id), nil
+}
 
 func ensureManagedDirectory(path string, uid, gid uint32, mode os.FileMode) error {
 	if uid > math.MaxInt32 || gid > math.MaxInt32 {

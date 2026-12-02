@@ -187,7 +187,7 @@ func TestValidateSocketDirectoryRejectsUnsafePathAndMode(t *testing.T) {
 	if err := os.WriteFile(regularFile, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := validateSocketDirectory(regularFile, uint32(os.Getgid())); err == nil {
+	if err := validateSocketDirectory(regularFile, os.Getgid()); err == nil {
 		t.Fatal("regular file was accepted as the helper runtime directory")
 	}
 
@@ -195,7 +195,7 @@ func TestValidateSocketDirectoryRejectsUnsafePathAndMode(t *testing.T) {
 	if err := os.Mkdir(wrongMode, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := validateSocketDirectory(wrongMode, uint32(os.Getgid())); err == nil {
+	if err := validateSocketDirectory(wrongMode, os.Getgid()); err == nil {
 		t.Fatal("runtime directory with group/world-restricted mode was accepted")
 	}
 
@@ -207,13 +207,35 @@ func TestValidateSocketDirectoryRejectsUnsafePathAndMode(t *testing.T) {
 	if err := os.Symlink(linkedTarget, linkedPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := validateSocketDirectory(linkedPath, uint32(os.Getgid())); err == nil {
+	if err := validateSocketDirectory(linkedPath, os.Getgid()); err == nil {
 		t.Fatal("symlinked runtime directory was accepted")
 	}
 
 	if os.Geteuid() == 0 {
-		if err := validateSocketDirectory(linkedTarget, uint32(os.Getgid())); err != nil {
+		if err := validateSocketDirectory(linkedTarget, os.Getgid()); err != nil {
 			t.Fatalf("root-owned runtime directory with expected group was rejected: %v", err)
+		}
+	}
+}
+
+func TestParseSocketGroupIDRejectsValuesThatCannotBePassedToChown(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  int
+	}{{value: "0", want: 0}, {value: "1", want: 1}, {value: "2147483647", want: 2147483647}} {
+		got, err := parseSocketGroupID(tc.value)
+		if err != nil {
+			t.Errorf("parseSocketGroupID(%q) failed: %v", tc.value, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("parseSocketGroupID(%q) = %d, want %d", tc.value, got, tc.want)
+		}
+	}
+
+	for _, value := range []string{"2147483648", "4294967296", "-1", "not-a-gid"} {
+		if got, err := parseSocketGroupID(value); err == nil {
+			t.Errorf("parseSocketGroupID(%q) = %d, want an error", value, got)
 		}
 	}
 }

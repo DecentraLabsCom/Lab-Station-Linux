@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -34,11 +35,11 @@ func servePrivilegedSocket() error {
 	if err != nil {
 		return errors.New("labstation group is unavailable")
 	}
-	groupID, err := strconv.ParseUint(group.Gid, 10, 32)
+	groupID, err := parseSocketGroupID(group.Gid)
 	if err != nil {
 		return errors.New("labstation group ID is invalid")
 	}
-	if err := validateSocketDirectory(filepath.Dir(privileged.SocketPath), uint32(groupID)); err != nil {
+	if err := validateSocketDirectory(filepath.Dir(privileged.SocketPath), groupID); err != nil {
 		return err
 	}
 	if err := removeStaleSocket(privileged.SocketPath); err != nil {
@@ -75,13 +76,21 @@ func servePrivilegedSocket() error {
 	}
 }
 
-func validateSocketDirectory(path string, labstationGID uint32) error {
+func parseSocketGroupID(value string) (int, error) {
+	groupID, err := strconv.ParseUint(value, 10, 32)
+	if err != nil || groupID > uint64(math.MaxInt32) {
+		return 0, errors.New("group ID is outside the supported range")
+	}
+	return int(groupID), nil
+}
+
+func validateSocketDirectory(path string, labstationGID int) error {
 	info, err := os.Lstat(path)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0750 {
 		return errors.New("privileged helper runtime directory is unsafe")
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat.Uid != 0 || stat.Gid != labstationGID {
+	if !ok || labstationGID < 0 || stat.Uid != 0 || uint64(stat.Gid) != uint64(labstationGID) {
 		return errors.New("privileged helper runtime directory owner is invalid")
 	}
 	return nil

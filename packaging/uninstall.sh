@@ -47,6 +47,19 @@ fi
 systemctl disable --now decentralabs-labstation.service 2>/dev/null || true
 systemctl disable --now decentralabs-labstation-helper.service 2>/dev/null || true
 systemctl disable --now decentralabs-labstation-fmu.service 2>/dev/null || true
+for unit_path in /etc/systemd/system/decentralabs-labstation-camera-*.service; do
+    [ -f "$unit_path" ] || continue
+    systemctl disable --now "$(basename "$unit_path")"
+    if [ "$PURGE" = 1 ]; then rm -f "$unit_path"; fi
+done
+if [ "$PURGE" = 1 ]; then
+    for camera_dir in /etc/decentralabs/lab-station/cameras/*; do
+        [ -d "$camera_dir" ] && [ ! -L "$camera_dir" ] || continue
+        rm -f "$camera_dir/mediamtx.yml" "$camera_dir/gateway-source.yml" "$camera_dir/mediamtx"
+        rmdir "$camera_dir" 2>/dev/null || true
+    done
+    rmdir /etc/decentralabs/lab-station/cameras 2>/dev/null || true
+fi
 rc-service decentralabs-labstation stop 2>/dev/null || true
 rc-service decentralabs-labstation-fmu stop 2>/dev/null || true
 rc-update del decentralabs-labstation default 2>/dev/null || true

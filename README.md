@@ -132,9 +132,11 @@ Linux engine rather than the native Windows Go toolchain. From PowerShell:
 ```
 
 The script reads the pinned sibling Git checkout at `..\FMU-Executor`, archives
-the exact revision pinned by Lab Station inside the container, and runs
-`go test -race -cover ./...`. Archiving the Git revision preserves canonical
-file bytes even when Windows has converted line endings in the working tree.
+the exact revision pinned by Lab Station inside the container, and runs the
+race-enabled Go suite plus the privileged setup integration suite. CI merges
+the resulting block coverage and enforces a minimum of 80%. Archiving the Git
+revision preserves canonical file bytes even when Windows has converted line
+endings in the working tree.
 To use a checkout in another location, pass its path:
 
 ```powershell
@@ -154,6 +156,7 @@ suite on Ubuntu for Go 1.23 and the current stable release.
 | Operational logs | [Shared log format, detail, rotation, and retention](docs/logging-policy.md) |
 | Station contract and shared test scenarios | [Station Contract](contracts/README.md) |
 | FMU Executor bundle, model contents, build, signing, release, and rollback | [Linux release packaging](packaging/README.md) |
+| USB and private IP video | [Camera setup and operation](docs/usb-cameras.md) |
 | Shared FMU Executor behavior and API | [FMU Executor repository](https://github.com/DecentraLabsCom/FMU-Executor) |
 
 For the corresponding Windows implementation, see the

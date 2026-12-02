@@ -44,6 +44,8 @@ type LinuxRuntime struct{}
 var sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$`)
 var interfaceNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,32}$`)
 var loginctlCommand = "/usr/bin/loginctl"
+var wakeConfigPath = "/etc/decentralabs/lab-station/wake-interfaces"
+var detectWakeSupervisor = DetectSupervisor
 
 func NewRuntime() Runtime { return LinuxRuntime{} }
 
@@ -146,7 +148,7 @@ func (LinuxRuntime) WakeStatus(interfaces []map[string]string) (bool, bool) {
 }
 
 func (LinuxRuntime) WakePersistent(interfaces []map[string]string) bool {
-	raw, err := os.ReadFile("/etc/decentralabs/lab-station/wake-interfaces")
+	raw, err := os.ReadFile(wakeConfigPath)
 	if err != nil {
 		return false
 	}
@@ -164,7 +166,7 @@ func (LinuxRuntime) WakePersistent(interfaces []map[string]string) bool {
 	if !found {
 		return false
 	}
-	if supervisor := DetectSupervisor(); supervisor == nil {
+	if supervisor := detectWakeSupervisor(); supervisor == nil {
 		return false
 	} else if supervisor.Name() == "systemd" {
 		return exec.Command("systemctl", "is-enabled", "--quiet", "decentralabs-labstation-wol.service").Run() == nil

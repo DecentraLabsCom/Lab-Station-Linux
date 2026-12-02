@@ -235,8 +235,9 @@ export LABSTATION_SETUP_E2E=1
 if [ -n "${LABSTATION_SETUP_TEST_BINARY:-}" ]; then
     "$LABSTATION_SETUP_TEST_BINARY" -test.run '^TestSetupEndToEnd$'
 else
-	go test -coverprofile=/tmp/labstation-setup.cover ./internal/agent
-	COVERAGE_REPORT=$(go tool cover -func=/tmp/labstation-setup.cover)
+	SETUP_COVERAGE_PROFILE=${LABSTATION_SETUP_COVERAGE_PROFILE:-/tmp/labstation-setup.cover}
+	go test -coverprofile="$SETUP_COVERAGE_PROFILE" ./internal/agent
+	COVERAGE_REPORT=$(go tool cover -func="$SETUP_COVERAGE_PROFILE")
     printf '%s\n' "$COVERAGE_REPORT" | grep -E '^github.com/decentralabs/lab-station-linux/internal/agent/|^total:'
     AGENT_COVERAGE=$(printf '%s\n' "$COVERAGE_REPORT" | awk '$1 == "total:" { gsub("%", "", $3); print $3 }')
     COVERAGE_MINIMUM=${LABSTATION_COVERAGE_MINIMUM:-80.0}

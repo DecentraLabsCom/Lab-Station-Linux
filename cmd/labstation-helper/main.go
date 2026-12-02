@@ -44,6 +44,19 @@ var secretValue = regexp.MustCompile(`^[\x20-\x7e]{32,512}$`)
 var loginctlBinary = "/usr/bin/loginctl"
 var systemctlBinary = "/usr/bin/systemctl"
 var rcServiceBinary = "/usr/sbin/rc-service"
+var passwdBinary = "/usr/bin/passwd"
+var secretDirectory = "/etc/decentralabs/lab-station/secrets"
+var openRCMarker = "/run/openrc"
+var lookupCallerID = user.LookupId
+var lookupManagedCleanupUser = user.Lookup
+var cleanTinyDeskData = agent.CleanTinyDeskWorkingData
+var cleanFMUData = cleanFMUTemporaryState
+var cleanupEffectiveUID = os.Geteuid
+var cleanupEffectiveGID = os.Getegid
+var requireManagedCleanupRoot = func() bool { return os.Geteuid() == 0 }
+var startManagedCleanupProcess = func(command *exec.Cmd) error { return command.Run() }
+var fmuTemporaryDataRoot = "/var/lib/decentralabs/fmu-executor/fmu-data"
+var fmuTemporaryManagedParents = []string{"/var/lib", "/var/lib/decentralabs", "/var/lib/decentralabs/fmu-executor"}
 
 const (
 	internalTinyDeskCleanup = "--internal-clean-tiny-desk"
@@ -107,17 +120,20 @@ func executeRequest(request request) ([]byte, error) {
 }
 
 func authorizeCaller(operation string) error {
-	if os.Geteuid() != 0 {
+	return authorizeCallerIdentity(os.Geteuid(), os.Getuid(), strings.TrimSpace(os.Getenv("SUDO_UID")), operation, lookupCallerID)
+}
+
+func authorizeCallerIdentity(effectiveUID, callerUID int, sudoUID, operation string, lookup func(string) (*user.User, error)) error {
+	if effectiveUID != 0 {
 		return errors.New("helper must run as root")
 	}
-	callerUID := strings.TrimSpace(os.Getenv("SUDO_UID"))
-	if callerUID == "" {
-		if os.Getuid() == 0 {
+	if sudoUID == "" {
+		if callerUID == 0 {
 			return nil
 		}
 		return errors.New("sudo caller identity is missing")
 	}
-	caller, err := user.LookupId(callerUID)
+	caller, err := lookup(sudoUID)
 	if err != nil {
 		return errors.New("sudo caller identity is invalid")
 	}
@@ -249,17 +265,17 @@ func executeWithContext(ctx context.Context, request request) error {
 		}
 		return exec.CommandContext(ctx, loginctlBinary, "terminate-session", request.SessionID).Run()
 	case "power-shutdown":
-		if !fileExists("/run/openrc") && commandExists("systemctl") {
+		if !fileExists(openRCMarker) && commandExists("systemctl") {
 			return runSystemctl(ctx, "poweroff")
 		}
 		return runApprovedCommand(ctx, []string{"/sbin/poweroff", "/usr/sbin/poweroff"})
 	case "power-hibernate":
-		if !fileExists("/run/openrc") && commandExists("systemctl") {
+		if !fileExists(openRCMarker) && commandExists("systemctl") {
 			return runSystemctl(ctx, "hibernate")
 		}
 		return runApprovedCommand(ctx, []string{loginctlBinary, "/bin/loginctl"}, "hibernate")
 	case "power-reboot":
-		if !fileExists("/run/openrc") && commandExists("systemctl") {
+		if !fileExists(openRCMarker) && commandExists("systemctl") {
 			return runSystemctl(ctx, "reboot")
 		}
 		return runApprovedCommand(ctx, []string{"/sbin/reboot", "/usr/sbin/reboot"})
@@ -270,7 +286,7 @@ func executeWithContext(ctx context.Context, request request) error {
 		if request.Action != "start" && request.Action != "stop" && request.Action != "restart" {
 			return errors.New("service action is not allowlisted")
 		}
-		if fileExists("/run/openrc") {
+		if fileExists(openRCMarker) {
 			return runApprovedCommand(ctx, []string{rcServiceBinary, "/sbin/rc-service", "/usr/bin/rc-service"}, strings.TrimSuffix(request.Unit, ".service"), request.Action)
 		}
 		return runSystemctl(ctx, request.Action, request.Unit)
@@ -287,7 +303,7 @@ func executeWithContext(ctx context.Context, request request) error {
 		if request.SecretID != "fmu-internal-token" {
 			return errors.New("secret is not allowlisted")
 		}
-		path := filepath.Join("/etc/decentralabs/lab-station/secrets", "fmu-internal-token.env")
+		path := filepath.Join(secretDirectory, "fmu-internal-token.env")
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -306,7 +322,7 @@ func executeInternalCleanup(operation string) error {
 	if err != nil {
 		return err
 	}
-	if !cleanupIdentityMatches(uid, gid, os.Geteuid(), os.Getegid()) {
+	if !cleanupIdentityMatches(uid, gid, cleanupEffectiveUID(), cleanupEffectiveGID()) {
 		return errors.New("internal cleanup must run as its workspace owner")
 	}
 	switch operation {
@@ -314,12 +330,12 @@ func executeInternalCleanup(operation string) error {
 		if username != "labuser" {
 			return errors.New("Tiny Desk cleanup identity is invalid")
 		}
-		return agent.CleanTinyDeskWorkingData()
+		return cleanTinyDeskData()
 	case internalFMUCleanup:
 		if username != "labstation-fmu" {
 			return errors.New("FMU cleanup identity is invalid")
 		}
-		return cleanFMUTemporaryState(context.Background())
+		return cleanFMUData(context.Background())
 	default:
 		return errors.New("internal cleanup operation is not allowlisted")
 	}
@@ -339,7 +355,7 @@ func internalCleanupIdentity(operation string) (string, uint32, uint32, error) {
 	default:
 		return "", 0, 0, errors.New("internal cleanup operation is not allowlisted")
 	}
-	account, err := user.Lookup(username)
+	account, err := lookupManagedCleanupUser(username)
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -371,24 +387,22 @@ func commandWithCredentials(ctx context.Context, executable string, args []strin
 }
 
 func runManagedCleanup(ctx context.Context, username, operation string) error {
-	if os.Geteuid() != 0 {
+	if !requireManagedCleanupRoot() {
 		return errors.New("managed cleanup launcher must run as root")
 	}
 	command, err := managedCleanupCommand(ctx, username, operation)
 	if err != nil {
 		return err
 	}
-	return command.Run()
+	return startManagedCleanupProcess(command)
 }
 
 func cleanFMUTemporaryState(ctx context.Context) error {
-	root := "/var/lib/decentralabs/fmu-executor/fmu-data"
-	for _, path := range []string{
-		"/var/lib",
-		"/var/lib/decentralabs",
-		"/var/lib/decentralabs/fmu-executor",
-		root,
-	} {
+	return cleanFMUTemporaryStateAt(ctx, fmuTemporaryManagedParents, fmuTemporaryDataRoot)
+}
+
+func cleanFMUTemporaryStateAt(ctx context.Context, managedParents []string, root string) error {
+	for _, path := range append(append([]string(nil), managedParents...), root) {
 		info, err := os.Lstat(path)
 		if os.IsNotExist(err) {
 			return nil
@@ -468,11 +482,11 @@ func isTinyDeskSession(name, remote, seat, sessionType string) bool {
 }
 
 func secretConfigured() bool {
-	return secretConfiguredAt("/etc/decentralabs/lab-station/secrets")
+	return secretConfiguredAt(secretDirectory)
 }
 
 func labuserPasswordConfigured() (bool, error) {
-	out, err := exec.Command("/usr/bin/passwd", "-S", "labuser").Output()
+	out, err := exec.Command(passwdBinary, "-S", "labuser").Output()
 	if err != nil {
 		return false, err
 	}
@@ -497,8 +511,7 @@ func secretConfiguredAt(directory string) bool {
 }
 
 func writeSecret(ctx context.Context, value string) error {
-	directory := "/etc/decentralabs/lab-station/secrets"
-	if err := writeSecretFile(directory, value); err != nil {
+	if err := writeSecretFile(secretDirectory, value); err != nil {
 		return err
 	}
 	return startOrRestartFMU(ctx)
@@ -543,7 +556,7 @@ func writeSecretFile(directory, value string) error {
 }
 
 func startOrRestartFMU(ctx context.Context) error {
-	if fileExists("/run/openrc") {
+	if fileExists(openRCMarker) {
 		if runApprovedCommand(ctx, []string{rcServiceBinary, "/sbin/rc-service", "/usr/bin/rc-service"}, "decentralabs-labstation-fmu", "status") == nil {
 			return runApprovedCommand(ctx, []string{rcServiceBinary, "/sbin/rc-service", "/usr/bin/rc-service"}, "decentralabs-labstation-fmu", "restart")
 		}
@@ -557,7 +570,7 @@ func startOrRestartFMU(ctx context.Context) error {
 }
 
 func stopFMU(ctx context.Context) error {
-	if fileExists("/run/openrc") {
+	if fileExists(openRCMarker) {
 		if runApprovedCommand(ctx, []string{rcServiceBinary, "/sbin/rc-service", "/usr/bin/rc-service"}, "decentralabs-labstation-fmu", "status") != nil {
 			return nil
 		}

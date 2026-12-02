@@ -16,6 +16,7 @@ import (
 const maxSessionPromptSeconds = 90
 
 var zenityBinary = "/usr/bin/zenity"
+var requirePrivilegedHelper = func() bool { return os.Geteuid() == 0 }
 var lookupSessionAccount = user.Lookup
 var sessionRuntimeDirectory = func(uid uint32) string { return filepath.Join("/run/user", strconv.FormatUint(uint64(uid), 10)) }
 var runSessionPrompt = runZenityPrompt
@@ -208,7 +209,7 @@ func sessionEnvironment(account *user.User, session map[string]string) []string 
 }
 
 func runZenityPrompt(ctx context.Context, args, environment []string, uid, gid uint32, groups []uint32) error {
-	if os.Geteuid() != 0 {
+	if !requirePrivilegedHelper() {
 		return errors.New("graphical session prompt must be launched by the privileged helper")
 	}
 	info, err := os.Stat(zenityBinary)

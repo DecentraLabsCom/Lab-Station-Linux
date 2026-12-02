@@ -21,6 +21,8 @@ import (
 
 const maxPrivilegedRequestBytes = 8192
 
+var lookupSocketPeer = user.LookupId
+
 type socketResponse struct {
 	OK     bool            `json:"ok"`
 	Output json.RawMessage `json:"output,omitempty"`
@@ -112,25 +114,42 @@ func handlePrivilegedConnection(connection *net.UnixConn) {
 	defer connection.Close()
 	_ = connection.SetDeadline(time.Now().Add(2 * time.Minute))
 
+	encoded, err := readPrivilegedRequest(connection)
+	if err != nil {
+		writeSocketResponse(connection, socketResponse{Error: "invalid helper request"})
+		return
+	}
 	peerUID, err := unixPeerUID(connection)
 	if err != nil {
 		writeSocketResponse(connection, socketResponse{Error: "caller identity is unavailable"})
 		return
 	}
-	peer, err := user.LookupId(strconv.FormatUint(uint64(peerUID), 10))
+	peer, err := lookupSocketPeer(strconv.FormatUint(uint64(peerUID), 10))
 	if err != nil {
 		writeSocketResponse(connection, socketResponse{Error: "caller identity is invalid"})
 		return
 	}
-	processPrivilegedRequest(connection, peerUID, peer.Username)
+	processPrivilegedPayload(connection, peerUID, peer.Username, encoded)
 }
 
 func processPrivilegedRequest(connection *net.UnixConn, peerUID uint32, username string) {
-	encoded, err := io.ReadAll(io.LimitReader(connection, maxPrivilegedRequestBytes+1))
-	if err != nil || len(encoded) == 0 || len(encoded) > maxPrivilegedRequestBytes {
+	encoded, err := readPrivilegedRequest(connection)
+	if err != nil {
 		writeSocketResponse(connection, socketResponse{Error: "invalid helper request"})
 		return
 	}
+	processPrivilegedPayload(connection, peerUID, username, encoded)
+}
+
+func readPrivilegedRequest(reader io.Reader) ([]byte, error) {
+	encoded, err := io.ReadAll(io.LimitReader(reader, maxPrivilegedRequestBytes+1))
+	if err != nil || len(encoded) == 0 || len(encoded) > maxPrivilegedRequestBytes {
+		return nil, errors.New("invalid helper request")
+	}
+	return encoded, nil
+}
+
+func processPrivilegedPayload(connection *net.UnixConn, peerUID uint32, username string, encoded []byte) {
 	if username != "root" && username != "labstationd" {
 		writeSocketResponse(connection, socketResponse{Error: "helper caller is not authorized for this operation"})
 		return

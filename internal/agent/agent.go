@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/decentralabs/lab-station-linux/internal/camera"
 	"github.com/decentralabs/lab-station-linux/internal/config"
 	"github.com/decentralabs/lab-station-linux/internal/host"
 	"github.com/decentralabs/lab-station-linux/internal/privileged"
@@ -76,6 +78,8 @@ type Request struct {
 	OperationID   string        `json:"operationId,omitempty"`
 }
 
+var cameraIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
+
 func New(cfg config.Config) *Agent { return &Agent{Config: cfg, Runtime: host.NewRuntime()} }
 func (a *Agent) hostRuntime() host.Runtime {
 	if a.Runtime != nil {
@@ -107,7 +111,26 @@ func (a *Agent) Execute(ctx context.Context, id, command string, args []string) 
 		message = strings.TrimSpace(stderr)
 	}
 	result := Result{ID: id, Command: command, CompletedAt: time.Now().UTC().Format(time.RFC3339Nano), Success: code < 2, ExitCode: code, Outcome: outcome, Message: message, Options: append([]string(nil), args...), Stdout: stdout, Stderr: stderr, DurationMs: time.Since(started).Milliseconds(), Metadata: metadata}
-	a.recordOperation(result)
+	if command == "camera" {
+		result.Message = "Station camera source exported"
+		if len(args) == 1 && args[0] == "catalog" {
+			result.Message = "Station camera inventory read"
+		}
+	}
+	a.recordOperation(operationResultForStorage(result))
+	return result
+}
+
+func operationResultForStorage(result Result) Result {
+	if result.Command != "camera" {
+		return result
+	}
+	result.Stdout = ""
+	result.Stderr = ""
+	result.Message = "Station camera source exported"
+	if len(result.Options) == 1 && result.Options[0] == "catalog" {
+		result.Message = "Station camera inventory read"
+	}
 	return result
 }
 
@@ -177,6 +200,12 @@ func (a *Agent) execute(ctx context.Context, command string, args []string) (int
 		return a.service(ctx, args[0])
 	case "fmu-executor":
 		return a.fmu(ctx, args[0])
+	case "camera":
+		output, err := camera.ReadPublishedSource(args, a.Config.Profile)
+		if err != nil {
+			return 2, "", err.Error(), map[string]any{"code": "CAMERA_SOURCE_UNAVAILABLE"}
+		}
+		return 0, output, "", map[string]any{"readOnly": true}
 	default:
 		return 2, "", "Station command is not implemented", map[string]any{"code": "STATION_COMMAND_REJECTED"}
 	}
@@ -230,6 +259,12 @@ func ValidateCommand(command string, args []string) error {
 			return nil
 		}
 		return errors.New("FMU Executor action is not allowlisted")
+	case "camera":
+		if len(args) == 1 && args[0] == "catalog" ||
+			len(args) == 2 && args[0] == "export" && cameraIDPattern.MatchString(args[1]) {
+			return nil
+		}
+		return errors.New("camera source read command is not allowlisted")
 	case "identity", "status-json", "energy audit":
 		if len(args) == 0 {
 			return nil
@@ -2157,7 +2192,11 @@ func hasLabUserRemote(sessions []map[string]any) bool {
 	return false
 }
 func architecture() string {
-	switch runtime.GOARCH {
+	return architectureFor(runtime.GOARCH)
+}
+
+func architectureFor(goarch string) string {
+	switch goarch {
 	case "amd64":
 		return "x86_64"
 	case "arm64":

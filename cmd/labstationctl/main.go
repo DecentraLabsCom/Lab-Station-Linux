@@ -15,31 +15,36 @@ import (
 	"time"
 
 	"github.com/decentralabs/lab-station-linux/internal/agent"
+	"github.com/decentralabs/lab-station-linux/internal/camera"
 	"github.com/decentralabs/lab-station-linux/internal/config"
 )
 
 func main() {
-	if len(os.Args) < 2 {
+	os.Exit(runCLI(os.Args[1:]))
+}
+
+func runCLI(args []string) int {
+	if len(args) == 0 {
 		usage()
-		os.Exit(2)
+		return 2
 	}
-	command := os.Args[1]
+	command := args[0]
 	if command == "setup" {
-		if err := agent.Setup(os.Args[2:]); err != nil {
+		if err := agent.Setup(args[1:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			os.Exit(2)
+			return 2
 		}
-		return
+		return 0
 	}
-	if command == "app" && len(os.Args) > 2 {
-		switch os.Args[2] {
+	if command == "app" && len(args) > 1 {
+		switch args[1] {
 		case "launch":
 			profile, err := loadApplicationProfile("/usr/share/decentralabs/lab-station/app-profile.json")
 			if err != nil || launchApplication(profile) != nil {
 				fmt.Fprintln(os.Stderr, "application launch failed")
-				os.Exit(2)
+				return 2
 			}
-			return
+			return 0
 		case "apply":
 			cfgPath := os.Getenv("LABSTATION_CONFIG")
 			if cfgPath == "" {
@@ -47,10 +52,10 @@ func main() {
 			}
 			if err := agent.ApplyApplicationProfile(cfgPath); err != nil {
 				fmt.Fprintln(os.Stderr, err)
-				os.Exit(2)
+				return 2
 			}
 			fmt.Println("Tiny Desk application profile updated")
-			return
+			return 0
 		}
 	}
 	cfgPath := os.Getenv("LABSTATION_CONFIG")
@@ -60,34 +65,41 @@ func main() {
 	cfg, err := load(cfgPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "unable to load station configuration")
-		os.Exit(2)
+		return 2
+	}
+	if command == "camera" {
+		if err := camera.Run(args[1:], cfg.Profile); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		return 0
 	}
 	instance := agent.New(cfg)
 	switch command {
 	case "config-check":
 		fmt.Println("station configuration valid")
-		return
+		return 0
 	case "heartbeat":
 		data, e := json.Marshal(instance.Status())
 		if e != nil {
-			os.Exit(2)
+			return 2
 		}
 		fmt.Println(string(data))
-		return
+		return 0
 	case "queue":
-		if len(os.Args) > 2 && os.Args[2] == "submit" {
-			if err := submitQueue(cfg, os.Args[3:]); err != nil {
+		if len(args) > 1 && args[1] == "submit" {
+			if err := submitQueue(cfg, args[2:]); err != nil {
 				fmt.Fprintln(os.Stderr, err)
-				os.Exit(2)
+				return 2
 			}
-			return
+			return 0
 		}
 	}
-	args := []string{}
-	if len(os.Args) > 2 {
-		args = os.Args[2:]
+	operatorArgs := []string{}
+	if len(args) > 1 {
+		operatorArgs = args[1:]
 	}
-	result := instance.ExecuteOperator(context.Background(), "", command, args)
+	result := instance.ExecuteOperator(context.Background(), "", command, operatorArgs)
 	if result.Stdout != "" {
 		fmt.Println(result.Stdout)
 	}
@@ -95,8 +107,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, result.Stderr)
 	}
 	if result.ExitCode > 0 {
-		os.Exit(result.ExitCode)
+		return result.ExitCode
 	}
+	return 0
 }
 
 func load(path string) (config.Config, error) {
@@ -369,5 +382,5 @@ func submitQueue(cfg config.Config, args []string) error {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: labstationctl <status-json|identity|heartbeat|local-mode|prepare-session|release-session|power|setup|config-check|app apply>")
+	fmt.Fprintln(os.Stderr, "usage: labstationctl <status-json|identity|heartbeat|local-mode|prepare-session|release-session|power|setup|config-check|app apply|camera>")
 }

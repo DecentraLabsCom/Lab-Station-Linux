@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -171,4 +172,104 @@ func readQueueSubmission(t *testing.T, stateDir, id string, target any) {
 	if err := json.Unmarshal(raw, target); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestRunCLIHandlesUsageAndMalformedConfigurationWithoutExiting(t *testing.T) {
+	code, stdout, stderr := runCLIWithOutput(t)
+	if code != 2 || stdout != "" || !strings.Contains(stderr, "usage: labstationctl") {
+		t.Fatalf("empty CLI invocation = code:%d stdout:%q stderr:%q", code, stdout, stderr)
+	}
+
+	invalidConfig := filepath.Join(t.TempDir(), "invalid.toml")
+	if err := os.WriteFile(invalidConfig, []byte("[station\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LABSTATION_CONFIG", invalidConfig)
+	code, stdout, stderr = runCLIWithOutput(t, "config-check")
+	if code != 2 || stdout != "" || !strings.Contains(stderr, "unable to load station configuration") {
+		t.Fatalf("malformed station config result = code:%d stdout:%q stderr:%q", code, stdout, stderr)
+	}
+
+	code, _, stderr = runCLIWithOutput(t, "app", "apply")
+	if code != 2 || stderr == "" {
+		t.Fatalf("app profile apply with malformed config = code:%d stderr:%q", code, stderr)
+	}
+}
+
+func TestRunCLILoadsConfiguredStationForValidationAndHeartbeat(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "station.toml")
+	if err := os.WriteFile(configPath, []byte(`[station]
+name = "course-station"
+profile = "hybrid"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LABSTATION_CONFIG", configPath)
+
+	code, stdout, stderr := runCLIWithOutput(t, "config-check")
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "station configuration valid") {
+		t.Fatalf("configuration check result = code:%d stdout:%q stderr:%q", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runCLIWithOutput(t, "heartbeat")
+	var status map[string]any
+	if code != 0 || stderr != "" || json.Unmarshal([]byte(strings.TrimSpace(stdout)), &status) != nil || len(status) == 0 {
+		t.Fatalf("heartbeat result = code:%d stdout:%q stderr:%q", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runCLIWithOutput(t, "identity")
+	if code != 0 || stderr != "" || !json.Valid([]byte(strings.TrimSpace(stdout))) {
+		t.Fatalf("operator identity result = code:%d stdout:%q stderr:%q", code, stdout, stderr)
+	}
+}
+
+func TestRunCLIRejectsInvalidSetupQueueAndCameraCommands(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		args []string
+	}{{
+		name: "unknown setup option",
+		args: []string{"setup", "--unknown-option"},
+	}, {
+		name: "invalid queue identifier",
+		args: []string{"queue", "submit", "--id", "bad/id", "--command", "identity"},
+	}, {
+		name: "invalid camera identifier",
+		args: []string{"camera", "configure-ip", "bad/id"},
+	}} {
+		t.Run(test.name, func(t *testing.T) {
+			code, _, _ := runCLIWithOutput(t, test.args...)
+			if code != 2 {
+				t.Fatalf("runCLI(%q) exit = %d, want 2", test.args, code)
+			}
+		})
+	}
+}
+
+func runCLIWithOutput(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	oldStdout, oldStderr := os.Stdout, os.Stderr
+	stdoutReader, stdoutWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderrReader, stderrWriter, err := os.Pipe()
+	if err != nil {
+		_ = stdoutReader.Close()
+		_ = stdoutWriter.Close()
+		t.Fatal(err)
+	}
+	os.Stdout, os.Stderr = stdoutWriter, stderrWriter
+	code := runCLI(args)
+	_ = stdoutWriter.Close()
+	_ = stderrWriter.Close()
+	os.Stdout, os.Stderr = oldStdout, oldStderr
+	stdout, stdoutErr := io.ReadAll(stdoutReader)
+	stderr, stderrErr := io.ReadAll(stderrReader)
+	_ = stdoutReader.Close()
+	_ = stderrReader.Close()
+	if stdoutErr != nil || stderrErr != nil {
+		t.Fatalf("read captured CLI output: stdout=%v stderr=%v", stdoutErr, stderrErr)
+	}
+	return code, string(stdout), string(stderr)
 }

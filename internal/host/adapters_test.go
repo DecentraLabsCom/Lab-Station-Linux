@@ -7,6 +7,13 @@ import (
 	"testing"
 )
 
+type wakeTestSupervisor string
+
+func (s wakeTestSupervisor) Name() string                        { return string(s) }
+func (s wakeTestSupervisor) Available() bool                     { return true }
+func (s wakeTestSupervisor) ServiceState(string) (string, error) { return "active", nil }
+func (s wakeTestSupervisor) ServiceAction(string, string) error  { return nil }
+
 func installCommand(t *testing.T, directory, name, body string) {
 	t.Helper()
 	path := filepath.Join(directory, name)
@@ -107,6 +114,79 @@ esac`)
 	}
 	if got := strings.Split(strings.TrimSpace(string(calls)), "\n"); len(got) != 2 || got[0] != "eth0" || got[1] != "eth1" {
 		t.Fatalf("untrusted interface reached ethtool: %q", calls)
+	}
+}
+
+func TestWakePersistenceRequiresOneLiveInterfaceAndEnabledSupervisorUnit(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	installCommand(t, bin, "systemctl", `printf '%s\n' "$*"; exit "${TEST_SYSTEMD_ENABLED:-0}"`)
+	installCommand(t, bin, "rc-update", `printf '%s\n' "${TEST_OPENRC_SERVICES:-} (default)"; exit "${TEST_OPENRC_EXIT:-0}"`)
+	addCommandDirectoryToPath(t, bin)
+	oldConfig, oldDetect := wakeConfigPath, detectWakeSupervisor
+	wakeConfigPath = filepath.Join(root, "wake-interfaces")
+	t.Cleanup(func() { wakeConfigPath, detectWakeSupervisor = oldConfig, oldDetect })
+	runtime := LinuxRuntime{}
+	interfaces := []map[string]string{{"name": "enp4s0"}, {"name": "wlan0"}}
+
+	if runtime.WakePersistent(interfaces) {
+		t.Fatal("missing wake configuration was reported persistent")
+	}
+	if err := os.WriteFile(wakeConfigPath, []byte("enp4s0 wlan0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.WakePersistent(interfaces) {
+		t.Fatal("multiple configured wake interfaces were accepted")
+	}
+	if err := os.WriteFile(wakeConfigPath, []byte("bad/name\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.WakePersistent(interfaces) {
+		t.Fatal("unsafe interface name was accepted")
+	}
+	if err := os.WriteFile(wakeConfigPath, []byte("eth9\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.WakePersistent(interfaces) {
+		t.Fatal("wake persistence was reported for an interface that is not present")
+	}
+	if err := os.WriteFile(wakeConfigPath, []byte("enp4s0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	detectWakeSupervisor = func() Supervisor { return nil }
+	if runtime.WakePersistent(interfaces) {
+		t.Fatal("wake persistence was reported without a service supervisor")
+	}
+
+	detectWakeSupervisor = func() Supervisor { return wakeTestSupervisor("systemd") }
+	t.Setenv("TEST_SYSTEMD_ENABLED", "0")
+	if !runtime.WakePersistent(interfaces) {
+		t.Fatal("enabled systemd Wake-on-LAN unit was not reported persistent")
+	}
+	t.Setenv("TEST_SYSTEMD_ENABLED", "1")
+	if runtime.WakePersistent(interfaces) {
+		t.Fatal("disabled systemd Wake-on-LAN unit was reported persistent")
+	}
+
+	detectWakeSupervisor = func() Supervisor { return wakeTestSupervisor("openrc") }
+	t.Setenv("TEST_OPENRC_SERVICES", "decentralabs-labstation-wol")
+	if !runtime.WakePersistent(interfaces) {
+		t.Fatal("enabled OpenRC Wake-on-LAN service was not reported persistent")
+	}
+	t.Setenv("TEST_OPENRC_SERVICES", "unrelated-service")
+	if runtime.WakePersistent(interfaces) {
+		t.Fatal("unrelated OpenRC service was reported as Wake-on-LAN persistence")
+	}
+	t.Setenv("TEST_OPENRC_EXIT", "1")
+	if runtime.WakePersistent(interfaces) {
+		t.Fatal("failed OpenRC status command was reported persistent")
+	}
+	detectWakeSupervisor = func() Supervisor { return wakeTestSupervisor("unsupported") }
+	if runtime.WakePersistent(interfaces) {
+		t.Fatal("unsupported supervisor was reported persistent")
 	}
 }
 

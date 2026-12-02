@@ -106,6 +106,30 @@ func TestLaunchApplicationRejectsInvalidMultiAppEnvelopeBeforeStartingAnything(t
 	}
 }
 
+func TestLaunchApplicationStopsStartedProcessGroupsWhenLaterExecutableFails(t *testing.T) {
+	root := t.TempDir()
+	writeLaunchFixture(t, root, "first", "#!/bin/sh\nexec sleep 30\n")
+	second := filepath.Join(root, "second", "run")
+	if err := os.MkdirAll(filepath.Dir(second), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(second, []byte("#!/missing/interpreter\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	profile := applicationProfile{Application: config.Application{CloseTimeoutSeconds: 1}, Applications: []config.ApplicationLaunch{
+		{ID: "first", Command: "/opt/lab/apps/first/run"},
+		{ID: "second", Command: "/opt/lab/apps/second/run"},
+	}}
+	started := time.Now()
+	err := launchApplicationAt(profile, root)
+	if err == nil {
+		t.Fatal("launch unexpectedly succeeded with an unavailable executable interpreter")
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("failed multi-app launch left its first process running too long: %s", elapsed)
+	}
+}
+
 func TestApplicationProcessGroupHelpersHandleTimeoutsAndInvalidPIDs(t *testing.T) {
 	for _, seconds := range []int{-1, 0, 11} {
 		if got := applicationCloseTimeout(seconds); got != 10*time.Second {

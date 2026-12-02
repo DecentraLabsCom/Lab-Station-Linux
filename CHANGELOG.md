@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-02
+
+### Added
+- Configure USB and private IP camera relays through the Station camera CLI,
+  including on-demand publishing, source-secret handling, and Gateway export.
+
+### Changed
+- Enforce at least 80% combined Go coverage in CI, including the privileged
+  setup integration suite.
+
 ## [0.8.1] - 2026-11-21
 
 ### Fixed

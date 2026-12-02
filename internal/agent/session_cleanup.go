@@ -9,11 +9,13 @@ import (
 	"strings"
 )
 
+var fmuExecutorApplicationEntry = "/opt/decentralabs/fmu-executor/app/main.py"
+
 func (a *Agent) cleanFMUExecutorState(ctx context.Context) error {
 	if a.cleanFMUExecutorStateOverride != nil {
 		return a.cleanFMUExecutorStateOverride(ctx)
 	}
-	if !fileExists("/opt/decentralabs/fmu-executor/app/main.py") {
+	if !fileExists(fmuExecutorApplicationEntry) {
 		return nil
 	}
 	supervisor := a.hostRuntime().Supervisor()

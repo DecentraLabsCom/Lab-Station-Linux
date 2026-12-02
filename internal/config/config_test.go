@@ -58,6 +58,56 @@ args = ["--label=course,#1", "quote \\\"ok\\\"", "--color=blue,green"]
 	}
 }
 
+func TestLoadHydratesFullStationAndMultiApplicationConfiguration(t *testing.T) {
+	cfg, err := Load(writeConfig(t, `[station]
+name = "course-station"
+profile = "hybrid"
+version = "test-build"
+state_dir = "/var/lib/decentralabs/lab-station/data/course"
+config_dir = "/etc/decentralabs/lab-station"
+log_dir = "/var/log/decentralabs/lab-station/course"
+management_user = "labstation-ops"
+management_port = 2222
+management_public_key = "ssh-ed25519 AAAATEST"
+transport = "ssh"
+supervisor = "systemd"
+guard_grace_seconds = 42
+allow_local_session_eviction = false
+
+[application]
+id = "course-app"
+user = "labuser"
+close_timeout_seconds = 25
+
+[[application.apps]]
+id = "primary"
+command = "/opt/lab/apps/primary/run"
+args = ["--mode=course"]
+close_coordinates = [320, 240]
+
+[[application.apps]]
+id = "secondary"
+command = "/opt/lab/apps/secondary/run"
+args = ["--read-only"]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Name != "course-station" || cfg.Profile != "hybrid" || cfg.Version != "test-build" ||
+		cfg.StateDir != "/var/lib/decentralabs/lab-station/data/course" || cfg.LogDir != "/var/log/decentralabs/lab-station/course" ||
+		cfg.ManagementUser != "labstation-ops" || cfg.ManagementPort != 2222 || cfg.ManagementPublicKey != "ssh-ed25519 AAAATEST" ||
+		cfg.Transport != "ssh" || cfg.Supervisor != "systemd" || cfg.GuardGraceSeconds != 42 || cfg.AllowLocalSessionEviction {
+		t.Fatalf("station settings were not fully loaded: %#v", cfg)
+	}
+	if cfg.Application.ID != "course-app" || cfg.Application.User != "labuser" || cfg.Application.CloseTimeoutSeconds != 25 || len(cfg.Applications) != 2 {
+		t.Fatalf("application settings were not fully loaded: %#v", cfg)
+	}
+	if cfg.Applications[0].ID != "primary" || cfg.Applications[0].CloseCoordinates[1] != 240 || cfg.Applications[0].Args[0] != "--mode=course" ||
+		cfg.Applications[1].ID != "secondary" || cfg.Applications[1].Args[0] != "--read-only" {
+		t.Fatalf("multi-application settings were not fully loaded: %#v", cfg.Applications)
+	}
+}
+
 func TestLoadApplicationCloseCoordinatesForSingleAndPrimaryMultiApp(t *testing.T) {
 	single, err := Load(writeConfig(t, `[application]
 command = "/opt/lab/apps/controller"

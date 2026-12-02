@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"os"
+	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -26,6 +28,469 @@ func TestDecodeRequestAcceptsOneBoundedStrictObject(t *testing.T) {
 func TestInternalCleanupRejectsUnlistedOperations(t *testing.T) {
 	if _, _, _, err := internalCleanupIdentity("--internal-clean-anything"); err == nil {
 		t.Fatal("internal cleanup accepted an unlisted operation")
+	}
+}
+
+func TestAuthorizeCallerIdentitySeparatesSudoAndServiceRoles(t *testing.T) {
+	lookup := func(id string) (*user.User, error) {
+		switch id {
+		case "1001":
+			return &user.User{Username: "labuser"}, nil
+		case "1002":
+			return &user.User{Username: "labstationd"}, nil
+		case "0":
+			return &user.User{Username: "root"}, nil
+		default:
+			return nil, errors.New("unknown uid")
+		}
+	}
+	for _, test := range []struct {
+		name      string
+		effective int
+		caller    int
+		sudoUID   string
+		operation string
+		wantError bool
+	}{
+		{name: "non-root process", effective: 1002, caller: 1002, operation: "secret-status", wantError: true},
+		{name: "root direct call", effective: 0, caller: 0, operation: "secret-status"},
+		{name: "missing sudo caller", effective: 0, caller: 1002, operation: "secret-status", wantError: true},
+		{name: "invalid sudo identity", effective: 0, caller: 0, sudoUID: "9999", operation: "secret-status", wantError: true},
+		{name: "labuser can check reservation only", effective: 0, caller: 0, sudoUID: "1001", operation: "lease-admission"},
+		{name: "labuser cannot mutate secret", effective: 0, caller: 0, sudoUID: "1001", operation: "secret-status", wantError: true},
+		{name: "daemon can control helper", effective: 0, caller: 0, sudoUID: "1002", operation: "secret-status"},
+		{name: "unknown operation denied", effective: 0, caller: 0, sudoUID: "1002", operation: "shell", wantError: true},
+		{name: "root sudo caller", effective: 0, caller: 0, sudoUID: "0", operation: "power-reboot"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := authorizeCallerIdentity(test.effective, test.caller, test.sudoUID, test.operation, lookup)
+			if (err != nil) != test.wantError {
+				t.Fatalf("authorization error = %v, wantError=%t", err, test.wantError)
+			}
+		})
+	}
+
+	t.Setenv("SUDO_UID", "")
+	err := authorizeCaller("secret-status")
+	if os.Geteuid() == 0 && err != nil {
+		t.Fatalf("root caller was rejected: %v", err)
+	}
+	if os.Geteuid() != 0 && err == nil {
+		t.Fatal("non-root helper process was accepted")
+	}
+}
+
+func TestManagedCleanupIdentityAndExecutionUseOnlyResolvedOwner(t *testing.T) {
+	oldLookup := lookupManagedCleanupUser
+	oldCleanTinyDesk, oldCleanFMU := cleanTinyDeskData, cleanFMUData
+	oldUID, oldGID := cleanupEffectiveUID, cleanupEffectiveGID
+	t.Cleanup(func() {
+		lookupManagedCleanupUser = oldLookup
+		cleanTinyDeskData, cleanFMUData = oldCleanTinyDesk, oldCleanFMU
+		cleanupEffectiveUID, cleanupEffectiveGID = oldUID, oldGID
+	})
+	lookupManagedCleanupUser = func(username string) (*user.User, error) {
+		return &user.User{Username: username, Uid: "1234", Gid: "2345"}, nil
+	}
+	cleanupEffectiveUID = func() int { return 1234 }
+	cleanupEffectiveGID = func() int { return 2345 }
+	var cleanedTinyDesk, cleanedFMU int
+	cleanTinyDeskData = func() error { cleanedTinyDesk++; return nil }
+	cleanFMUData = func(context.Context) error { cleanedFMU++; return nil }
+
+	for _, operation := range []string{internalTinyDeskCleanup, internalFMUCleanup} {
+		if err := executeInternalCleanup(operation); err != nil {
+			t.Fatalf("managed cleanup %s failed: %v", operation, err)
+		}
+	}
+	if cleanedTinyDesk != 1 || cleanedFMU != 1 {
+		t.Fatalf("cleanup dispatch counts = tiny-desk:%d FMU:%d", cleanedTinyDesk, cleanedFMU)
+	}
+
+	cleanupEffectiveUID = func() int { return 9999 }
+	if err := executeInternalCleanup(internalTinyDeskCleanup); err == nil || !strings.Contains(err.Error(), "workspace owner") {
+		t.Fatalf("wrong workspace owner was not rejected: %v", err)
+	}
+	if cleanedTinyDesk != 1 {
+		t.Fatal("cleanup ran after the workspace owner check failed")
+	}
+	lookupManagedCleanupUser = func(username string) (*user.User, error) {
+		return &user.User{Username: username, Uid: "bad", Gid: "2345"}, nil
+	}
+	if _, _, _, err := internalCleanupIdentity(internalFMUCleanup); err == nil {
+		t.Fatal("malformed managed account identifiers were accepted")
+	}
+}
+
+func TestManagedCleanupCommandBindsExpectedAccountAndOperation(t *testing.T) {
+	oldLookup := lookupManagedCleanupUser
+	t.Cleanup(func() { lookupManagedCleanupUser = oldLookup })
+	lookupManagedCleanupUser = func(username string) (*user.User, error) {
+		return &user.User{Username: username, Uid: "2345", Gid: "3456"}, nil
+	}
+	command, err := managedCleanupCommand(context.Background(), "labuser", internalTinyDeskCleanup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentials := command.SysProcAttr.Credential
+	if command.Args[len(command.Args)-1] != internalTinyDeskCleanup || credentials == nil || credentials.Uid != 2345 || credentials.Gid != 3456 {
+		t.Fatalf("managed cleanup command = %#v, credentials = %#v", command.Args, credentials)
+	}
+	if _, err := managedCleanupCommand(context.Background(), "labstationd", internalTinyDeskCleanup); err == nil {
+		t.Fatal("cleanup launcher accepted a caller other than the account owner")
+	}
+	if _, err := managedCleanupCommand(context.Background(), "labuser", "--internal-clean-unknown"); err == nil {
+		t.Fatal("cleanup launcher accepted an unlisted operation")
+	}
+}
+
+func TestManagedCleanupLauncherChecksPrivilegeAndRunsOwnerScopedCommand(t *testing.T) {
+	oldLookup, oldRequireRoot, oldStart := lookupManagedCleanupUser, requireManagedCleanupRoot, startManagedCleanupProcess
+	t.Cleanup(func() {
+		lookupManagedCleanupUser, requireManagedCleanupRoot, startManagedCleanupProcess = oldLookup, oldRequireRoot, oldStart
+	})
+	lookupManagedCleanupUser = func(username string) (*user.User, error) {
+		return &user.User{Username: username, Uid: "2345", Gid: "3456"}, nil
+	}
+	var launched *exec.Cmd
+	startManagedCleanupProcess = func(command *exec.Cmd) error {
+		launched = command
+		return nil
+	}
+	requireManagedCleanupRoot = func() bool { return false }
+	if err := runManagedCleanup(context.Background(), "labstation-fmu", internalFMUCleanup); err == nil || !strings.Contains(err.Error(), "must run as root") {
+		t.Fatalf("unprivileged cleanup launch error = %v", err)
+	}
+	if launched != nil {
+		t.Fatal("cleanup command ran before the root authorization check")
+	}
+
+	requireManagedCleanupRoot = func() bool { return true }
+	if err := runManagedCleanup(context.Background(), "labstation-fmu", internalFMUCleanup); err != nil {
+		t.Fatal(err)
+	}
+	if launched == nil || launched.Args[len(launched.Args)-1] != internalFMUCleanup ||
+		launched.SysProcAttr.Credential == nil || launched.SysProcAttr.Credential.Uid != 2345 || launched.SysProcAttr.Credential.Gid != 3456 {
+		t.Fatalf("cleanup command was not bound to the workspace account: %#v", launched)
+	}
+	if err := runManagedCleanup(context.Background(), "labuser", internalFMUCleanup); err == nil {
+		t.Fatal("cleanup launcher accepted a username that does not own the cleanup operation")
+	}
+}
+
+func TestFMUTemporaryStateWrapperUsesManagedRootAndParents(t *testing.T) {
+	oldRoot, oldParents := fmuTemporaryDataRoot, fmuTemporaryManagedParents
+	t.Cleanup(func() { fmuTemporaryDataRoot, fmuTemporaryManagedParents = oldRoot, oldParents })
+	base := t.TempDir()
+	fmuTemporaryManagedParents = []string{base}
+	fmuTemporaryDataRoot = filepath.Join(base, "fmu-data")
+	temporary := filepath.Join(fmuTemporaryDataRoot, ".tmp", "request")
+	if err := os.MkdirAll(temporary, 0700); err != nil {
+		t.Fatal(err)
+	}
+	scratch := filepath.Join(temporary, "frame.bin")
+	if err := os.WriteFile(scratch, []byte("discard"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanFMUTemporaryState(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(scratch); !os.IsNotExist(err) {
+		t.Fatalf("FMU temporary state remains: %v", err)
+	}
+}
+
+func TestSecretWriteFailuresNeverLeavePartialTemporaryCredentials(t *testing.T) {
+	root := t.TempDir()
+	parentFile := filepath.Join(root, "not-a-directory")
+	if err := os.WriteFile(parentFile, []byte("blocked"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSecretFile(filepath.Join(parentFile, "secrets"), "fixture-secret-value-over-32-characters"); err == nil {
+		t.Fatal("secret write accepted a non-directory parent")
+	}
+
+	temporaryConflict := filepath.Join(root, "temporary-conflict")
+	if err := os.MkdirAll(temporaryConflict, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(temporaryConflict, "fmu-internal-token.env.new"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSecretFile(temporaryConflict, "fixture-secret-value-over-32-characters"); err == nil {
+		t.Fatal("secret write replaced an occupied temporary path")
+	}
+
+	targetConflict := filepath.Join(root, "target-conflict")
+	if err := os.MkdirAll(targetConflict, 0700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(targetConflict, "fmu-internal-token.env")
+	if err := os.Mkdir(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSecretFile(targetConflict, "fixture-secret-value-over-32-characters"); err == nil {
+		t.Fatal("secret write replaced a non-file destination")
+	}
+	if _, err := os.Stat(target + ".new"); !os.IsNotExist(err) {
+		t.Fatalf("failed atomic replacement left a plaintext staging file: %v", err)
+	}
+}
+
+func TestLeaseAdmissionRequestFailsClosedWithoutAnActiveReservation(t *testing.T) {
+	response, err := executeRequest(request{Operation: "lease-admission", StateDir: t.TempDir()})
+	if err == nil || response != nil || err.Error() != "no active reservation permits application access" {
+		t.Fatalf("lease admission result = %q, %v", response, err)
+	}
+}
+
+func TestHelperOperationBudgetsCoverInteractiveCleanupPowerAndDefaultWork(t *testing.T) {
+	for operation, want := range map[string]time.Duration{
+		"terminate-session":     25 * time.Second,
+		"confirm-local-session": 2 * time.Minute,
+		"service-action":        90 * time.Second,
+		"fmu-clean-temp":        90 * time.Second,
+		"tiny-desk-clean":       90 * time.Second,
+		"secret-set":            90 * time.Second,
+		"secret-clear":          90 * time.Second,
+		"power-shutdown":        30 * time.Second,
+		"power-hibernate":       30 * time.Second,
+		"power-reboot":          30 * time.Second,
+		"identity":              15 * time.Second,
+	} {
+		if got := helperOperationBudget(operation); got != want {
+			t.Errorf("helperOperationBudget(%q) = %s, want %s", operation, got, want)
+		}
+	}
+}
+
+func TestOpenRCServiceActionUsesTheAllowlistedServiceNameAndVerb(t *testing.T) {
+	root := t.TempDir()
+	marker := filepath.Join(root, "openrc")
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(root, "rc-service.log")
+	rcService := filepath.Join(root, "rc-service")
+	writeExecutable(t, rcService, "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$TEST_RC_SERVICE_LOG\"\n")
+	oldMarker, oldCommand := openRCMarker, rcServiceBinary
+	openRCMarker, rcServiceBinary = marker, rcService
+	t.Cleanup(func() { openRCMarker, rcServiceBinary = oldMarker, oldCommand })
+	t.Setenv("TEST_RC_SERVICE_LOG", log)
+	if err := executeWithContext(context.Background(), request{Operation: "service-action", Unit: "decentralabs-labstation-fmu.service", Action: "restart"}); err != nil {
+		t.Fatal(err)
+	}
+	args, err := os.ReadFile(log)
+	if err != nil || string(args) != "decentralabs-labstation-fmu restart\n" {
+		t.Fatalf("OpenRC action = %q, error = %v", args, err)
+	}
+}
+
+func TestOpenRCFMUServiceTransitionsChooseStartRestartAndStopSafely(t *testing.T) {
+	root := t.TempDir()
+	marker := filepath.Join(root, "openrc")
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(root, "rc-service.log")
+	rcService := filepath.Join(root, "rc-service")
+	writeExecutable(t, rcService, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_RC_SERVICE_LOG\"\nif [ \"$2\" = status ]; then exit \"${TEST_OPENRC_ACTIVE:-1}\"; fi\n")
+	oldMarker, oldCommand := openRCMarker, rcServiceBinary
+	openRCMarker, rcServiceBinary = marker, rcService
+	t.Cleanup(func() { openRCMarker, rcServiceBinary = oldMarker, oldCommand })
+	t.Setenv("TEST_RC_SERVICE_LOG", log)
+	t.Setenv("TEST_OPENRC_ACTIVE", "0")
+	if err := startOrRestartFMU(context.Background()); err != nil {
+		t.Fatalf("restart active OpenRC service: %v", err)
+	}
+	if err := stopFMU(context.Background()); err != nil {
+		t.Fatalf("stop active OpenRC service: %v", err)
+	}
+	t.Setenv("TEST_OPENRC_ACTIVE", "1")
+	if err := startOrRestartFMU(context.Background()); err != nil {
+		t.Fatalf("start inactive OpenRC service: %v", err)
+	}
+	if err := stopFMU(context.Background()); err != nil {
+		t.Fatalf("leave inactive OpenRC service stopped: %v", err)
+	}
+	commands, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "decentralabs-labstation-fmu status\ndecentralabs-labstation-fmu restart\n" +
+		"decentralabs-labstation-fmu status\ndecentralabs-labstation-fmu stop\n" +
+		"decentralabs-labstation-fmu status\ndecentralabs-labstation-fmu start\n" +
+		"decentralabs-labstation-fmu status\n"
+	if string(commands) != want {
+		t.Fatalf("OpenRC FMU service transitions = %q", commands)
+	}
+}
+
+func TestApprovedCommandRunnerSkipsRelativeMissingAndNonExecutableCandidates(t *testing.T) {
+	root := t.TempDir()
+	plain := filepath.Join(root, "plain")
+	if err := os.WriteFile(plain, []byte("not executable"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	directory := filepath.Join(root, "directory")
+	if err := os.Mkdir(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	err := runApprovedCommand(context.Background(), []string{"", "relative-command", filepath.Join(root, "missing"), directory, plain}, "unused")
+	if err == nil || !strings.Contains(err.Error(), "approved host command is unavailable") {
+		t.Fatalf("unsafe command candidates error = %v", err)
+	}
+}
+
+func TestSessionScopeAndCloseTimeoutParsersRejectUnsafeValues(t *testing.T) {
+	for _, value := range []string{"", "scope", "../session.scope", "session/one.scope", "session\\one.scope", "session\nname.scope"} {
+		if validSessionScope(value) {
+			t.Errorf("validSessionScope(%q) accepted unsafe scope", value)
+		}
+	}
+	for _, value := range []string{"session-1.scope", "user.slice-session.scope"} {
+		if !validSessionScope(value) {
+			t.Errorf("validSessionScope(%q) rejected a valid scope", value)
+		}
+	}
+	for _, seconds := range []int{-1, 0, 11} {
+		if got := effectiveCloseTimeout(seconds); got != maxTinyDeskCloseTimeout {
+			t.Errorf("effectiveCloseTimeout(%d) = %s", seconds, got)
+		}
+	}
+	if got := effectiveCloseTimeout(4); got != 4*time.Second {
+		t.Fatalf("effectiveCloseTimeout(4) = %s", got)
+	}
+}
+
+func TestTemporaryFMUCleanupValidatesParentsAndPreservesPersistentAssets(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "managed")
+	data := filepath.Join(root, "fmu-data")
+	parents := []string{root}
+	if err := os.MkdirAll(filepath.Join(data, ".tmp", "request-1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	persistent := filepath.Join(data, "BouncingBall.fmu")
+	if err := os.WriteFile(persistent, []byte("persistent model"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	transient := filepath.Join(data, ".tmp", "request-1", "scratch.bin")
+	if err := os.WriteFile(transient, []byte("scratch"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanFMUTemporaryStateAt(context.Background(), parents, data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(transient); !os.IsNotExist(err) {
+		t.Fatalf("temporary FMU data remains: %v", err)
+	}
+	if contents, err := os.ReadFile(persistent); err != nil || string(contents) != "persistent model" {
+		t.Fatalf("persistent FMU asset changed: %q, %v", contents, err)
+	}
+
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.Mkdir(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linked := filepath.Join(root, "linked-parent")
+	if err := os.Symlink(outside, linked); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanFMUTemporaryStateAt(context.Background(), []string{linked}, data); err == nil {
+		t.Fatal("cleanup followed a symlinked managed parent")
+	}
+	if err := cleanFMUTemporaryStateAt(context.Background(), []string{filepath.Join(root, "missing")}, data); err != nil {
+		t.Fatalf("missing managed root should be an empty cleanup: %v", err)
+	}
+}
+
+func TestFMUServiceTransitionsAndSecretLifecycleUseScopedPaths(t *testing.T) {
+	root := t.TempDir()
+	bin := filepath.Join(root, "systemctl")
+	log := filepath.Join(root, "systemctl.log")
+	writeExecutable(t, bin, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_SYSTEMCTL_LOG\"\nif [ \"$1\" = is-active ]; then exit \"${TEST_FMU_ACTIVE:-1}\"; fi\n")
+	oldSystemctl, oldSecrets, oldOpenRC := systemctlBinary, secretDirectory, openRCMarker
+	t.Cleanup(func() { systemctlBinary, secretDirectory, openRCMarker = oldSystemctl, oldSecrets, oldOpenRC })
+	systemctlBinary = bin
+	secretDirectory = filepath.Join(root, "secrets")
+	openRCMarker = filepath.Join(root, "no-openrc")
+	t.Setenv("TEST_SYSTEMCTL_LOG", log)
+	t.Setenv("TEST_FMU_ACTIVE", "1")
+	secret := "camera-independent-fmu-secret-with-adequate-length"
+	if err := writeSecret(context.Background(), secret); err != nil {
+		t.Fatalf("store FMU secret and start service: %v", err)
+	}
+	secretPath := filepath.Join(secretDirectory, "fmu-internal-token.env")
+	if contents, err := os.ReadFile(secretPath); err != nil || strings.Contains(string(contents), secret) {
+		t.Fatalf("secret was missing or persisted as plaintext: %q, %v", contents, err)
+	}
+
+	t.Setenv("TEST_FMU_ACTIVE", "0")
+	if err := startOrRestartFMU(context.Background()); err != nil {
+		t.Fatalf("restart active FMU service: %v", err)
+	}
+	if err := stopFMU(context.Background()); err != nil {
+		t.Fatalf("stop active FMU service: %v", err)
+	}
+	t.Setenv("TEST_FMU_ACTIVE", "1")
+	if err := stopFMU(context.Background()); err != nil {
+		t.Fatalf("inactive FMU service should remain stopped: %v", err)
+	}
+	t.Setenv("TEST_FMU_ACTIVE", "0")
+	if err := executeWithContext(context.Background(), request{Operation: "secret-clear", SecretID: "fmu-internal-token"}); err != nil {
+		t.Fatalf("clear FMU secret: %v", err)
+	}
+	if _, err := os.Stat(secretPath); !os.IsNotExist(err) {
+		t.Fatalf("secret-clear left the secret file behind: %v", err)
+	}
+
+	commands, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "is-active --quiet decentralabs-labstation-fmu.service\nstart decentralabs-labstation-fmu.service\n" +
+		"is-active --quiet decentralabs-labstation-fmu.service\nrestart decentralabs-labstation-fmu.service\n" +
+		"is-active --quiet decentralabs-labstation-fmu.service\nstop decentralabs-labstation-fmu.service\n" +
+		"is-active --quiet decentralabs-labstation-fmu.service\n" +
+		"is-active --quiet decentralabs-labstation-fmu.service\nstop decentralabs-labstation-fmu.service\n"
+	if string(commands) != want {
+		t.Fatalf("unexpected FMU systemd lifecycle:\n%s", commands)
+	}
+}
+
+func TestPasswordAndHelperStatusOperationsReportOnlyState(t *testing.T) {
+	oldPasswd, oldSecretDirectory := passwdBinary, secretDirectory
+	t.Cleanup(func() { passwdBinary, secretDirectory = oldPasswd, oldSecretDirectory })
+	root := t.TempDir()
+	passwdBinary = filepath.Join(root, "passwd")
+	secretDirectory = filepath.Join(root, "secrets")
+	writeExecutable(t, passwdBinary, "#!/bin/sh\nprintf 'labuser P 01/01/2026 0 99999 7 -1\\n'\n")
+	configured, err := labuserPasswordConfigured()
+	if err != nil || !configured {
+		t.Fatalf("configured password status = %t, %v", configured, err)
+	}
+
+	writeExecutable(t, passwdBinary, "#!/bin/sh\nprintf 'labuser L 01/01/2026 0 99999 7 -1\\n'\n")
+	configured, err = labuserPasswordConfigured()
+	if err != nil || configured {
+		t.Fatalf("locked password status = %t, %v", configured, err)
+	}
+	writeExecutable(t, passwdBinary, "#!/bin/sh\nprintf 'unexpected-output\\n'\n")
+	if _, err := labuserPasswordConfigured(); err == nil {
+		t.Fatal("malformed passwd output was accepted")
+	}
+	writeExecutable(t, passwdBinary, "#!/bin/sh\nexit 7\n")
+	if _, err := labuserPasswordConfigured(); err == nil {
+		t.Fatal("passwd execution failure was ignored")
+	}
+
+	status, err := executeRequest(request{Operation: "secret-status"})
+	if err != nil || string(status) != `{"configured":false}` {
+		t.Fatalf("secret status response = %q, %v", status, err)
+	}
+	passwordStatus, err := executeRequest(request{Operation: "labuser-password-status"})
+	if err == nil || passwordStatus != nil {
+		t.Fatal("helper exposed malformed account status")
 	}
 }
 
@@ -185,6 +650,18 @@ func TestExecuteRejectsOperationsAndPrivilegedArgumentsOutsideAllowlist(t *testi
 				t.Fatal("execute accepted a request outside the allowlist")
 			}
 		})
+	}
+}
+
+func TestExecuteRequestHidesPrivilegedOperationFailureDetails(t *testing.T) {
+	for _, operation := range []request{
+		{Operation: "unlisted-operation"},
+		{Operation: "service-action", Unit: "ssh.service", Action: "restart"},
+	} {
+		output, err := executeRequest(operation)
+		if err == nil || err.Error() != "privileged operation rejected" || output != nil {
+			t.Errorf("executeRequest(%#v) = %q, %v; want a generic failure and no output", operation, output, err)
+		}
 	}
 }
 

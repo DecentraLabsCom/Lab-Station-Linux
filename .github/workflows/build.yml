@@ -20,7 +20,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        go-version: ["1.23.x", "stable"]
+        go:
+          - version: "1.23.x"
+            image: golang:1.23
+          - version: stable
+            image: golang:latest
     steps:
       - uses: actions/checkout@v7
       - name: Read pinned Gateway contract revision
@@ -48,16 +52,32 @@ jobs:
           path: .fmu-executor-source
       - uses: actions/setup-go@v7
         with:
-          go-version: ${{ matrix.go-version }}
+          go-version: ${{ matrix.go.version }}
           cache: true
       - name: Verify Go formatting
         run: test -z "$(gofmt -l .)"
       - name: Run go vet
         run: go vet ./...
-      - name: Run unit tests with race detection and coverage
+      - name: Run Go tests and enforce 80% combined coverage
         env:
-          FMU_EXECUTOR_SOURCE: ${{ github.workspace }}/.fmu-executor-source
-        run: sh scripts/check-go-coverage.sh
+          FMU_EXECUTOR_COMMIT: ${{ steps.fmu-pin.outputs.commit }}
+          GO_IMAGE: ${{ matrix.go.image }}
+        run: |
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/src:ro" \
+            --volume "$GITHUB_WORKSPACE/.fmu-executor-source:/fmu-executor-source:ro" \
+            --env FMU_EXECUTOR_COMMIT \
+            --workdir /src \
+            "$GO_IMAGE" \
+            sh -c '
+            set -eu
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq sudo
+            mkdir -p /tmp/fmu-executor-source
+            git -c safe.directory=/fmu-executor-source -c core.autocrlf=false -C /fmu-executor-source archive --format=tar "$FMU_EXECUTOR_COMMIT" > /tmp/fmu-executor-source.tar
+            tar -xf /tmp/fmu-executor-source.tar -C /tmp/fmu-executor-source
+            FMU_EXECUTOR_SOURCE=/tmp/fmu-executor-source sh scripts/check-go-coverage.sh
+          '
       - name: Smoke test amd64 and arm64 release bundles
         env:
           FMU_EXECUTOR_SOURCE: ${{ github.workspace }}/.fmu-executor-source

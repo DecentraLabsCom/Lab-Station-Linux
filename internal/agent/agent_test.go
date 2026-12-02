@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -422,6 +423,106 @@ func TestNewIDProducesUniqueFixedWidthHexIdentifiers(t *testing.T) {
 	}
 	if _, err := hex.DecodeString(first); err != nil {
 		t.Fatalf("newID() returned non-hex data: %q", first)
+	}
+}
+
+func TestArchitectureMappingCoversSupportedReleaseTargets(t *testing.T) {
+	for goarch, want := range map[string]string{
+		"amd64":   "x86_64",
+		"arm64":   "aarch64",
+		"386":     "x86",
+		"arm":     "armv7",
+		"riscv64": "",
+	} {
+		if got := architectureFor(goarch); got != want {
+			t.Errorf("architectureFor(%q) = %q, want %q", goarch, got, want)
+		}
+	}
+	if got := architecture(); got != architectureFor(runtime.GOARCH) {
+		t.Fatalf("host architecture = %q, want mapping for %q", got, runtime.GOARCH)
+	}
+}
+
+func TestFMUCleanupRestartsActiveServiceBeforeClearingTemporaryState(t *testing.T) {
+	oldEntry := fmuExecutorApplicationEntry
+	t.Cleanup(func() { fmuExecutorApplicationEntry = oldEntry })
+	entry := filepath.Join(t.TempDir(), "fmu", "app", "main.py")
+	if err := os.MkdirAll(filepath.Dir(entry), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(entry, []byte("installed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fmuExecutorApplicationEntry = entry
+
+	tests := []struct {
+		name                string
+		supervisor          host.Supervisor
+		state               string
+		helpErrorAt         string
+		deactivateOnRestart bool
+		wantError           string
+		wantOperations      []string
+	}{
+		{name: "active service restarts then cleans", state: "active", wantOperations: []string{"service-action:restart", "fmu-clean-temp"}},
+		{name: "inactive service only cleans", state: "inactive", wantOperations: []string{"fmu-clean-temp"}},
+		{name: "supervisor unavailable", wantError: "supervisor is unavailable"},
+		{name: "unknown state", state: "unknown", wantError: "service state is unavailable"},
+		{name: "restart rejected", state: "active", helpErrorAt: "service-action", wantError: "could not be restarted", wantOperations: []string{"service-action:restart"}},
+		{name: "restart did not remain active", state: "active", deactivateOnRestart: true, wantError: "did not return to the active state", wantOperations: []string{"service-action:restart"}},
+		{name: "cleanup rejected", state: "inactive", helpErrorAt: "fmu-clean-temp", wantError: "temporary state could not be removed", wantOperations: []string{"fmu-clean-temp"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			states := map[string]string{}
+			unit := serviceUnit("systemd", "decentralabs-labstation-fmu.service")
+			if test.state != "" {
+				states[unit] = test.state
+			}
+			supervisor := test.supervisor
+			if supervisor == nil && test.name != "supervisor unavailable" {
+				supervisor = fakeSupervisor{name: "systemd", states: states}
+			}
+			runtime := &fakeRuntime{supervisor: supervisor}
+			agent := &Agent{Config: config.Defaults(), Runtime: runtime}
+			var operations []string
+			agent.runHelper = func(_ context.Context, encoded []byte) error {
+				var call map[string]any
+				if err := json.Unmarshal(encoded, &call); err != nil {
+					return err
+				}
+				operation, _ := call["operation"].(string)
+				label := operation
+				if action, ok := call["action"].(string); ok {
+					label += ":" + action
+				}
+				operations = append(operations, label)
+				if label == test.helpErrorAt || test.helpErrorAt != "" && operation == test.helpErrorAt {
+					return errors.New("synthetic helper refusal")
+				}
+				if operation == "service-action" && test.deactivateOnRestart {
+					states[unit] = "inactive"
+				}
+				return nil
+			}
+			err := agent.cleanFMUExecutorState(context.Background())
+			if test.wantError == "" {
+				if err != nil {
+					t.Fatalf("cleanFMUExecutorState() error = %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), test.wantError) {
+				t.Fatalf("cleanFMUExecutorState() error = %v, want text %q", err, test.wantError)
+			}
+			if strings.Join(operations, ",") != strings.Join(test.wantOperations, ",") {
+				t.Fatalf("helper operations = %v, want %v", operations, test.wantOperations)
+			}
+		})
+	}
+
+	fmuExecutorApplicationEntry = filepath.Join(t.TempDir(), "not-installed")
+	agentWithoutInstall := &Agent{Config: config.Defaults()}
+	if err := agentWithoutInstall.cleanFMUExecutorState(context.Background()); err != nil {
+		t.Fatalf("absent FMU Executor should require no cleanup: %v", err)
 	}
 }
 

@@ -167,6 +167,7 @@ for GOARCH_VALUE in amd64 arm64; do
     done
     install -m 0644 "$ROOT/config/station.toml" "$PAYLOAD/etc/decentralabs/lab-station/station.toml.example"
     install -m 0644 "$ROOT/README.md" "$PAYLOAD/usr/share/doc/lab-station-linux/README.md"
+    install -D -m 0644 "$ROOT/docs/usb-cameras.md" "$PAYLOAD/usr/share/doc/lab-station-linux/docs/usb-cameras.md"
     SMART_WAREHOUSE_DEMO_JSON=false
     if [ -n "${FMU_EXECUTOR_SOURCE:-}" ]; then
         mkdir -p "$PAYLOAD/usr/share/decentralabs/lab-station/fmu-executor-source"

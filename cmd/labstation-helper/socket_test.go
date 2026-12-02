@@ -2,9 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -125,6 +127,57 @@ func TestHandlePrivilegedConnectionUsesKernelPeerCredentials(t *testing.T) {
 		}
 	} else if response.OK || response.Error != "helper caller is not authorized for this operation" {
 		t.Fatalf("unprivileged peer response = %#v", response)
+	}
+}
+
+func TestHandlePrivilegedConnectionRejectsUnresolvedPeerIdentity(t *testing.T) {
+	oldLookup := lookupSocketPeer
+	lookupSocketPeer = func(string) (*user.User, error) {
+		return nil, errors.New("synthetic unknown uid")
+	}
+	t.Cleanup(func() { lookupSocketPeer = oldLookup })
+
+	path := shortSocketPath(t)
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close(); _ = os.Remove(path) })
+	serverErr := make(chan error, 1)
+	go func() {
+		connection, err := listener.AcceptUnix()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		handlePrivilegedConnection(connection)
+		serverErr <- nil
+	}()
+
+	client, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(client, `{"operation":"secret-status"}`+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := io.ReadAll(client)
+	_ = client.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+	var response socketResponse
+	if err := json.Unmarshal(encoded, &response); err != nil {
+		t.Fatalf("server returned invalid JSON: %q (%v)", encoded, err)
+	}
+	if response.OK || response.Error != "caller identity is invalid" {
+		t.Fatalf("unresolved kernel peer response = %#v", response)
 	}
 }
 

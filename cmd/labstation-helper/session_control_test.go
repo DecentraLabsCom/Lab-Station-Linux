@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestFindTinyDeskSupervisorMatchesSessionScopeAndCommand(t *testing.T) {
@@ -248,6 +251,114 @@ exit 4
 	}
 	if _, err := os.Stat(forced); err == nil {
 		t.Fatal("local seat session reached logind termination")
+	}
+}
+
+func TestWaitForTinyDeskSessionEndDistinguishesChangeTimeoutAndDisappearance(t *testing.T) {
+	root := t.TempDir()
+	loginctl := filepath.Join(root, "loginctl")
+	writeExecutable(t, loginctl, `#!/bin/sh
+if [ "$1" = "show-session" ]; then
+  [ "$TEST_CONTROL_MODE" = "gone" ] || [ "$TEST_CONTROL_MODE" = "list-error" ] && exit 1
+  if [ "$TEST_CONTROL_MODE" = "changed" ]; then printf 'Name=other\nRemote=yes\nSeat=\nType=x11\n'; else printf 'Name=labuser\nRemote=yes\nSeat=\nType=x11\n'; fi
+  exit 0
+fi
+if [ "$1" = "list-sessions" ]; then
+  [ "$TEST_CONTROL_MODE" = "list-error" ] && exit 3
+  [ "$TEST_CONTROL_MODE" = "listed" ] && printf 'xrdp-7 1001 labuser\n'
+  exit 0
+fi
+exit 4
+`)
+	oldLoginctl := loginctlBinary
+	loginctlBinary = loginctl
+	t.Cleanup(func() { loginctlBinary = oldLoginctl })
+	expected := request{SessionID: "xrdp-7", SessionUser: "labuser", SessionRemote: "yes", SessionType: "x11"}
+
+	t.Setenv("TEST_CONTROL_MODE", "stable")
+	ended, err := waitForTinyDeskSessionEnd(context.Background(), expected, 10*time.Millisecond)
+	if err != nil || ended {
+		t.Fatalf("stable session result = ended:%t err:%v, want timeout without error", ended, err)
+	}
+	t.Setenv("TEST_CONTROL_MODE", "changed")
+	if ended, err := waitForTinyDeskSessionEnd(context.Background(), expected, time.Second); err == nil || ended {
+		t.Fatalf("changed session identity result = ended:%t err:%v", ended, err)
+	}
+	t.Setenv("TEST_CONTROL_MODE", "gone")
+	if ended, err := waitForTinyDeskSessionEnd(context.Background(), expected, time.Second); err != nil || !ended {
+		t.Fatalf("disappeared session result = ended:%t err:%v", ended, err)
+	}
+	t.Setenv("TEST_CONTROL_MODE", "list-error")
+	if ended, err := waitForTinyDeskSessionEnd(context.Background(), expected, time.Second); err == nil || ended {
+		t.Fatalf("session inventory failure result = ended:%t err:%v", ended, err)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if ended, err := waitForTinyDeskSessionEnd(canceled, expected, time.Second); !errors.Is(err, context.Canceled) || ended {
+		t.Fatalf("canceled wait result = ended:%t err:%v", ended, err)
+	}
+}
+
+func TestForcedTerminationRevalidatesIdentityScopeAndSessionExistence(t *testing.T) {
+	root := t.TempDir()
+	loginctl := filepath.Join(root, "loginctl")
+	log := filepath.Join(root, "loginctl.log")
+	writeExecutable(t, loginctl, `#!/bin/sh
+if [ "$1" = "show-session" ]; then
+  if [ "$TEST_CONTROL_MODE" = "gone" ] || [ "$TEST_CONTROL_MODE" = "gone-listed" ] || [ "$TEST_CONTROL_MODE" = "list-error" ]; then exit 1; fi
+  if [ "$TEST_CONTROL_MODE" = "changed" ]; then printf 'Name=other\n'; else printf 'Name=labuser\n'; fi
+  printf 'Remote=yes\nSeat=\nType=x11\n'
+  if [ "$4" = "Scope" ]; then
+    if [ "$TEST_CONTROL_MODE" = "scope-changed" ]; then printf 'Scope=other.scope\n'; else printf 'Scope=session-rdp-7.scope\n'; fi
+  fi
+  exit 0
+fi
+if [ "$1" = "list-sessions" ]; then
+  [ "$TEST_CONTROL_MODE" = "list-error" ] && exit 3
+  [ "$TEST_CONTROL_MODE" = "listed" ] || [ "$TEST_CONTROL_MODE" = "gone-listed" ] || [ "$TEST_CONTROL_MODE" = "terminate-error-listed" ] && printf 'rdp-7 1001 labuser\n'
+  exit 0
+fi
+if [ "$1" = "terminate-session" ]; then
+  printf '%s\n' "$*" >> "$TEST_CONTROL_LOG"
+  [ "$TEST_CONTROL_MODE" = "terminate-error" ] || [ "$TEST_CONTROL_MODE" = "terminate-error-listed" ] && exit 4
+  exit 0
+fi
+exit 5
+`)
+	oldLoginctl := loginctlBinary
+	loginctlBinary = loginctl
+	t.Cleanup(func() { loginctlBinary = oldLoginctl })
+	t.Setenv("TEST_CONTROL_LOG", log)
+	expected := request{SessionID: "rdp-7", SessionUser: "labuser", SessionRemote: "yes", SessionType: "x11"}
+	for _, test := range []struct {
+		mode      string
+		wantError bool
+	}{
+		{mode: "ready"},
+		{mode: "gone"},
+		{mode: "gone-listed", wantError: true},
+		{mode: "changed", wantError: true},
+		{mode: "scope-changed", wantError: true},
+		{mode: "list-error", wantError: true},
+		{mode: "terminate-error"},
+		{mode: "terminate-error-listed", wantError: true},
+	} {
+		t.Run(test.mode, func(t *testing.T) {
+			t.Setenv("TEST_CONTROL_MODE", test.mode)
+			_ = os.Remove(log)
+			err := terminateApprovedTinyDeskSession(context.Background(), expected, "session-rdp-7.scope")
+			if (err != nil) != test.wantError {
+				t.Fatalf("forced termination error = %v, wantError=%t", err, test.wantError)
+			}
+		})
+	}
+	t.Setenv("TEST_CONTROL_MODE", "ready")
+	_ = os.Remove(log)
+	if err := terminateApprovedTinyDeskSession(context.Background(), expected, "different.scope"); err == nil {
+		t.Fatal("forced termination accepted a changed logind scope")
+	}
+	if _, err := os.Stat(log); err == nil {
+		t.Fatal("termination reached logind after the session scope changed")
 	}
 }
 

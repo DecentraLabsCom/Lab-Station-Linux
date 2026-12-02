@@ -123,7 +123,13 @@ jobs:
         run: |
           test -z "$(gofmt -l .)"
           go vet ./...
-          go test -race ./...
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/src:ro" \
+            --volume "$GITHUB_WORKSPACE/.fmu-executor-source:/fmu-executor-source:ro" \
+            --workdir /src \
+            --env FMU_EXECUTOR_SOURCE=/fmu-executor-source \
+            golang:1.23 \
+            go test -race ./...
           sh packaging/test-build.sh
 
       - name: Prepare Minisign keys

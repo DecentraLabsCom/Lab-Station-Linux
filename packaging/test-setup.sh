@@ -27,7 +27,7 @@ printf '[Globals]\nEnableUserWindowManager=true\nUserWindowManager=startwm.sh\n\
 
 # Other XRDP users continue to use the site's existing default script.
 printf '#!/bin/sh\nexit 0\n' > /etc/xrdp/startwm.sh
-cp /etc/xrdp/startwm.sh /tmp/labstation-original-startwm.sh
+STARTWM_CHECKSUM=$(sha256sum /etc/xrdp/startwm.sh)
 
 cat > "$FAKE_BIN/systemctl" <<'EOF'
 #!/bin/sh
@@ -278,7 +278,7 @@ done
 id -nG labstation-fmu | tr ' ' '\n' | grep -qx labstation-fmu
 test -d /var/lib/decentralabs/lab-station/data/commands/inbox
 test "$(stat -c '%a' /var/lib/decentralabs/lab-station/data)" = 2770
-cmp /etc/xrdp/startwm.sh /tmp/labstation-original-startwm.sh
+test "$(sha256sum /etc/xrdp/startwm.sh)" = "$STARTWM_CHECKSUM"
 test "$(stat -c '%u:%g:%a' /var/lib/decentralabs/lab-station/tiny-desk-session/startwm.sh)" = '0:0:755'
 test -f /var/lib/decentralabs/lab-station/tiny-desk-session/.xsession
 test "$(stat -c '%u:%g:%a' /var/lib/decentralabs/lab-station/tiny-desk-session)" = '0:0:755'

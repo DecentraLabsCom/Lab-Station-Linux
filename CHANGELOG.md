@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-09
+
+### Fixed
+
+- Start Tiny Desk through a protected per-user XRDP launcher that prepares a
+  writable home for labuser before launching the managed session.
+- Limit desktop cleanup at reservation Release to managed Tiny Desk sessions,
+  preserving other desktops and the host's XRDP disconnect policy.
+
+### Added
+
+- Add `labstationctl tiny-desk check` and stage timings for Openbox, application
+  launch and first windows. Document the Guacamole and XRDP canary recipe.
+
 ## [0.9.0] - 2026-12-02
 
 ### Added

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -531,7 +532,7 @@ func TestSetupEndToEnd(t *testing.T) {
 	if err := os.WriteFile("/etc/xrdp/xrdp.ini", []byte("[Globals]\nallow_channels=true\nallow_multimon=true\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile("/etc/xrdp/sesman.ini", []byte("[Globals]\nEnableUserWindowManager=true\n\n[Security]\nXAuthorityInSystemDir=no\n\n[Xorg]\nparam=Xorg\nparam=-config\nparam=xrdp/xorg.conf\nparam=-noreset\nparam=-nolisten\nparam=tcp\nparam=-logfile\nparam=.xorgxrdp.%s.log\n"), 0o644); err != nil {
+	if err := os.WriteFile("/etc/xrdp/sesman.ini", []byte("[Globals]\nEnableUserWindowManager=true\nUserWindowManager=startwm.sh\n\n[Security]\nXAuthorityInSystemDir=no\n\n[Xorg]\nparam=Xorg\nparam=-config\nparam=xrdp/xorg.conf\nparam=-noreset\nparam=-nolisten\nparam=tcp\nparam=-logfile\nparam=.xorgxrdp.%s.log\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	configPath := "/etc/decentralabs/lab-station/e2e.toml"
@@ -581,8 +582,32 @@ func TestSetupEndToEnd(t *testing.T) {
 		"--wake-interface=eth0",
 		"--no-install-deps",
 	}
+	// Simulate an upgrade from a release that managed the disconnect timer.
+	savedSesman, err := os.ReadFile(xrdpSesmanPath + ".decentralabs-lab-station.bak")
+	if err != nil {
+		t.Fatal(err)
+	}
+	managedSesman, err := os.ReadFile(xrdpSesmanPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousSesman := append(managedSesman, []byte("\n[Sessions]\nKillDisconnected=true\nDisconnectedTimeLimit=240\n")...)
+	if err := os.WriteFile(xrdpSesmanPath, previousSesman, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(xrdpSesmanPath+".decentralabs-lab-station.sha256", []byte(fmt.Sprintf("%x\n", sha256.Sum256(previousSesman))), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := Setup(args); err != nil {
 		t.Fatalf("Setup() failed in isolated systemd container: %v", err)
+	}
+	managedSesman, err = os.ReadFile(xrdpSesmanPath)
+	if err != nil || strings.Contains(string(managedSesman), "KillDisconnected") {
+		t.Fatalf("setup retained the previous Station-imposed timer: %s (%v)", managedSesman, err)
+	}
+	backupAfter, err := os.ReadFile(xrdpSesmanPath + ".decentralabs-lab-station.bak")
+	if err != nil || string(savedSesman) != string(backupAfter) {
+		t.Fatalf("setup changed the original sesman.ini backup: %v", err)
 	}
 	fmuAccount, err := user.Lookup("labstation-fmu")
 	if err != nil {
@@ -641,6 +666,7 @@ func TestSetupEndToEnd(t *testing.T) {
 	if !readinessAgent.tinyDeskConfigurationReady() {
 		t.Fatal("the installed Tiny Desk layout did not report ready when all managed files were valid")
 	}
+	testTinyDeskPreflight(t, readinessConfig)
 	readinessConfig.Application.CloseCoordinates = []int{120, 160, 640}
 	readinessAgent.Config = readinessConfig
 	if _, err := os.Stat("/usr/bin/xdotool"); os.IsNotExist(err) {
@@ -1380,18 +1406,111 @@ func runXrdpConfigurationFailureCases(t *testing.T) {
 		return os.WriteFile("/etc/xrdp/sesman.ini", []byte("[Xorg]\nparam=Xorg\n"), 0o644)
 	}, configureTinyDeskSesman, "changed after Lab Station configured it")
 	run("sesman has no usable Xorg section", func() error {
-		if err := os.WriteFile("/etc/xrdp/sesman.ini", []byte("[Globals]\nEnableUserWindowManager=true\n"), 0o644); err != nil {
+		if err := os.WriteFile("/etc/xrdp/sesman.ini", []byte("[Globals]\nEnableUserWindowManager=true\nUserWindowManager=startwm.sh\n"), 0o644); err != nil {
 			return err
 		}
 		return os.Remove("/etc/xrdp/sesman.ini.decentralabs-lab-station.sha256")
 	}, configureTinyDeskSesman, "requires one usable [Xorg] section")
 	run("sesman path has no xauth", func() error {
-		data := "[Globals]\nEnableUserWindowManager=true\n\n[Xorg]\nparam=Xorg\n\n[SessionVariables]\nPATH=/nonexistent\n"
+		data := "[Globals]\nEnableUserWindowManager=true\nUserWindowManager=startwm.sh\n\n[Xorg]\nparam=Xorg\n\n[SessionVariables]\nPATH=/nonexistent\n"
 		if err := os.WriteFile("/etc/xrdp/sesman.ini", []byte(data), 0o644); err != nil {
 			return err
 		}
 		return os.Remove("/etc/xrdp/sesman.ini.decentralabs-lab-station.sha256")
 	}, configureTinyDeskSesman, "xauth is unavailable on the original XRDP session PATH")
+}
+
+func testTinyDeskPreflight(t *testing.T, cfg config.Config) {
+	t.Helper()
+	states := map[string]string{"xrdp.service": "active", "xrdp-sesman.service": "active"}
+	a := &Agent{
+		Config:  cfg,
+		Runtime: &fakeRuntime{supervisor: fakeSupervisor{name: "systemd", states: states}},
+	}
+
+	assertFailure := func(want string) {
+		t.Helper()
+		if err := a.CheckTinyDesk(); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("CheckTinyDesk() = %v, want %q", err, want)
+		}
+	}
+	originalProfile := a.Config.Profile
+	a.Config.Profile = "fmu-only"
+	assertFailure("no Tiny Desk session")
+	a.Config.Profile = originalProfile
+
+	appPath := "/opt/lab/apps/tiny-desk-preflight-test"
+	if err := os.MkdirAll(filepath.Dir(appPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	makeReadinessExecutable(t, appPath)
+	a.Config.Application.Command = appPath + "-missing"
+	assertFailure("application is unavailable")
+	a.Config.Application.Command = appPath
+
+	wmPath := filepath.Join(tinyDeskSessionHome, tinyDeskUserWindowManager)
+	if err := os.Chmod(wmPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	assertFailure("startwm.sh is missing or changed")
+	if err := os.Chmod(wmPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sshDir := filepath.Join(tinyDeskWorkHome, ".ssh")
+	if err := os.Chmod(sshDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	assertFailure("mode 0700")
+	if err := os.Chmod(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(sshDir, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	assertFailure("owned by labuser")
+	ids, err := lookupUserIDs("labuser")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(sshDir, int(ids.uid), int(ids.gid)); err != nil {
+		t.Fatal(err)
+	}
+
+	logPath := filepath.Join(tinyDeskWorkHome, ".xsession-errors")
+	if err := os.WriteFile(logPath, []byte("test startup log"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	assertFailure("regular file with mode 0600")
+	if err := os.Chmod(logPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(logPath, int(ids.uid), int(ids.gid)); err != nil {
+		t.Fatal(err)
+	}
+
+	sesman, err := os.ReadFile(xrdpSesmanPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	earlyTimeout := string(sesman) + "\n[Sessions]\nKillDisconnected=true\nDisconnectedTimeLimit=60\n"
+	if err := os.WriteFile(xrdpSesmanPath, []byte(earlyTimeout), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	assertFailure("may end sessions during the 120-second Tiny Desk reconnect window")
+	if err := os.WriteFile(xrdpSesmanPath, sesman, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	states["xrdp.service"] = "inactive"
+	assertFailure("xrdp service is not active")
+	states["xrdp.service"] = "active"
+	states["xrdp-sesman.service"] = "inactive"
+	assertFailure("xrdp-sesman service is not active")
+	states["xrdp-sesman.service"] = "active"
+	if err := a.CheckTinyDesk(); err != nil {
+		t.Fatalf("installed Tiny Desk failed preflight: %v", err)
+	}
 }
 
 func runFmuExecutorInstallationFailureCases(t *testing.T, source string) {

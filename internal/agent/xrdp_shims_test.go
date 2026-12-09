@@ -101,8 +101,25 @@ func TestXrdpXorgShimScopesLogRedirectToLabuser(t *testing.T) {
 	}
 }
 
+func TestXrdpUserWindowManagerRequiresTheProtectedAccountScript(t *testing.T) {
+	for _, testCase := range []struct {
+		config string
+		valid  bool
+	}{
+		{"[Globals]\nEnableUserWindowManager=YES\nUserWindowManager=startwm.sh\nDefaultWindowManager=/custom/desktop.sh\n", true},
+		{"[Globals]\nEnableUserWindowManager=false\nUserWindowManager=startwm.sh\n", false},
+		{"[Globals]\nEnableUserWindowManager=true\n", false},
+		{"[Globals]\nEnableUserWindowManager=true\nUserWindowManager=/etc/xrdp/startwm.sh\n", false},
+		{"[Sessions]\nEnableUserWindowManager=true\nUserWindowManager=startwm.sh\n", false},
+	} {
+		if err := validateXrdpUserWindowManager(testCase.config); (err == nil) != testCase.valid {
+			t.Errorf("validate startup for %q = %v, want valid=%t", testCase.config, err, testCase.valid)
+		}
+	}
+}
+
 func TestXrdpSesmanConfigPreservesOtherUsers(t *testing.T) {
-	input := "[Globals]\nEnableUserWindowManager=true\n\n[Xorg]\nparam=/usr/lib/xorg/Xorg\nparam=-config\nparam=xrdp/xorg.conf\nparam=-logfile\nparam=.xorgxrdp.%s.log\n\n[SessionVariables]\nPULSE_SCRIPT=/etc/xrdp/pulse/default.pa\n"
+	input := "[Globals]\nEnableUserWindowManager=true\nUserWindowManager=startwm.sh\nDefaultWindowManager=/etc/xrdp/startwm.sh\n\n[Sessions]\nKillDisconnected=false\nDisconnectedTimeLimit=75\nPolicy=Default\n\n[Xorg]\nparam=/usr/lib/xorg/Xorg\nparam=-config\nparam=xrdp/xorg.conf\nparam=-logfile\nparam=.xorgxrdp.%s.log\n\n[SessionVariables]\nPULSE_SCRIPT=/etc/xrdp/pulse/default.pa\n"
 	updated, realXorg, originalPath, err := transformXrdpSesmanConfig(input)
 	if err != nil {
 		t.Fatal(err)
@@ -111,6 +128,8 @@ func TestXrdpSesmanConfigPreservesOtherUsers(t *testing.T) {
 		t.Fatalf("unexpected original programs: %q, %q", realXorg, originalPath)
 	}
 	for _, want := range []string{
+		"[Globals]\nEnableUserWindowManager=true\nUserWindowManager=startwm.sh\nDefaultWindowManager=/etc/xrdp/startwm.sh",
+		"[Sessions]\nKillDisconnected=false\nDisconnectedTimeLimit=75\nPolicy=Default",
 		"param=" + tinyDeskXorgShimPath,
 		"param=-logfile\nparam=.xorgxrdp.%s.log",
 		"PULSE_SCRIPT=/etc/xrdp/pulse/default.pa",
@@ -208,15 +227,15 @@ func TestDisconnectedSessionPolicyParsingAndReadiness(t *testing.T) {
 		contents string
 		ready    bool
 	}{
-		{contents: "[Sessions]\nKillDisconnected=false\nDisconnectedTimeLimit=240\n"},
-		{contents: "[Sessions]\nKillDisconnected=true\nDisconnectedTimeLimit=180\n"},
+		{contents: "[Sessions]\nKillDisconnected=false\nDisconnectedTimeLimit=240\n", ready: true},
+		{contents: "[Sessions]\nKillDisconnected=true\nDisconnectedTimeLimit=90\n"},
 		{contents: "[Sessions]\nKillDisconnected=true\nDisconnectedTimeLimit=240\n", ready: true},
 	} {
 		if err := os.WriteFile(path, []byte(testCase.contents), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		status := xrdpDisconnectedSessionPolicyStatus(path)
-		if status["ready"] != testCase.ready || status["configured"] != testCase.ready || status["available"] != true {
+		if status["ready"] != testCase.ready || status["configured"] != true || status["available"] != true {
 			t.Fatalf("sesman status = %#v, want ready=%t", status, testCase.ready)
 		}
 	}

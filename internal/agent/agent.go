@@ -345,7 +345,7 @@ func (a *Agent) Status() map[string]any {
 	remoteReady := applicationConfigured && xrdpState == "active" && tinyDeskReady
 	rdpSessionPolicy := map[string]any{"applicable": physicalAvailable}
 	if physicalAvailable {
-		for key, value := range xrdpDisconnectedSessionPolicyStatus("/etc/xrdp/sesman.ini") {
+		for key, value := range xrdpDisconnectedSessionPolicyStatus(xrdpSesmanPath) {
 			rdpSessionPolicy[key] = value
 		}
 	}
@@ -372,7 +372,7 @@ func (a *Agent) Status() map[string]any {
 		physicalIssues = append(physicalIssues, "xrdp service is not active")
 	}
 	if physicalAvailable && !tinyDeskReady {
-		physicalIssues = append(physicalIssues, "Tiny Desk session or its 240-second disconnected-session hard limit is not ready; verify XRDP startup configuration, wmctrl, xdotool when close coordinates are configured, the labuser password and xrdp channel restrictions")
+		physicalIssues = append(physicalIssues, "Tiny Desk configuration is incomplete; run sudo labstationctl tiny-desk check")
 	}
 	if physicalAvailable && !sessionsOK {
 		physicalIssues = append(physicalIssues, "login session inventory is unavailable")
@@ -866,23 +866,13 @@ func joinSessionTargets(localSessions, remoteSessions []map[string]any) []map[st
 	return targets
 }
 
-func dedicatedLocalReleaseTargets(sessions []map[string]any) []map[string]any {
-	targets := make([]map[string]any, 0, len(sessions))
+func hasRemoteDesktopSession(sessions []map[string]any) bool {
 	for _, session := range sessions {
-		if session["kind"] != "local" {
-			continue
+		if oneOf(fmt.Sprint(session["type"]), "x11", "wayland") {
+			return true
 		}
-		if active, ok := session["active"].(bool); ok && !active {
-			continue
-		}
-		user, _ := session["user"].(string)
-		user = strings.TrimSpace(user)
-		if user == "" || strings.EqualFold(user, "labuser") {
-			continue
-		}
-		targets = append(targets, session)
 	}
-	return targets
+	return false
 }
 
 func isTinyDeskRemoteSession(session map[string]any) bool {
@@ -1005,97 +995,52 @@ func (a *Agent) release(ctx context.Context, args []string) (int, string, string
 			return 2, "", "an RDP client reconnected; automatic session release was cancelled", map[string]any{"code": "STATION_RDP_CLIENT_CONNECTED", "retryable": false}
 		}
 	}
-	localTerminationRetryable := false
-	terminated, closedLocal, closeFailureCode, closeFailure := func() (int, int, string, string) {
+	terminated, closeFailureCode, closeFailure := func() (int, string, string) {
 		a.disconnectMu.Lock()
 		defer a.disconnectMu.Unlock()
 
 		currentLocal, currentRemote, currentKnown := a.hostRuntime().Sessions()
 		if !currentKnown {
-			return 0, 0, "STATION_SESSION_QUERY_FAILED", "session inventory became unavailable before session release"
+			return 0, "STATION_SESSION_QUERY_FAILED", "session inventory became unavailable before session release"
 		}
 		if protectLocalSessions {
 			if a.localModeEnabled() {
-				return 0, 0, "STATION_LOCAL_MODE_ACTIVE", "local mode became active before automatic session release"
+				return 0, "STATION_LOCAL_MODE_ACTIVE", "local mode became active before automatic session release"
 			}
 			if safe, reason := expiredLeaseSessionSafety(a.Config.Profile, currentLocal, currentRemote); !safe {
-				return 0, 0, "STATION_RELEASE_PROTECTED_SESSION_ACTIVE", "automatic Release was deferred: " + reason
+				return 0, "STATION_RELEASE_PROTECTED_SESSION_ACTIVE", "automatic Release was deferred: " + reason
 			}
 		}
 		closed := 0
-		closedLocalSessions := 0
 		for _, session := range currentRemote {
 			if !isTinyDeskRemoteSession(session) {
 				continue
 			}
 			if requireRDPDisconnected {
 				if connected, known := a.hostRuntime().RDPClientsConnected(); !known {
-					return closed, closedLocalSessions, "STATION_RDP_CLIENT_STATE_UNKNOWN", "RDP connection state is unavailable; refusing automatic session release"
+					return closed, "STATION_RDP_CLIENT_STATE_UNKNOWN", "RDP connection state is unavailable; refusing automatic session release"
 				} else if connected {
-					return closed, closedLocalSessions, "STATION_RDP_CLIENT_CONNECTED", "an RDP client reconnected; automatic session release was cancelled"
+					return closed, "STATION_RDP_CLIENT_CONNECTED", "an RDP client reconnected; automatic session release was cancelled"
 				}
 			}
+			started := time.Now()
+			a.log("tiny-desk-release-close-started", map[string]any{"sessionId": session["id"]})
 			if err := a.helper(ctx, helperSessionRequest(session, true, a.Config.Application.CloseTimeoutSeconds, true)); err != nil {
-				return closed, closedLocalSessions, "STATION_SESSION_TERMINATION_FAILED", "unable to close Tiny Desk session: " + err.Error()
+				a.logError("tiny-desk-release-close-failed", map[string]any{"sessionId": session["id"], "durationMs": time.Since(started).Milliseconds(), "error": err.Error()})
+				return closed, "STATION_SESSION_TERMINATION_FAILED", "unable to close Tiny Desk session: " + err.Error()
 			}
+			a.log("tiny-desk-release-close-completed", map[string]any{"sessionId": session["id"], "durationMs": time.Since(started).Milliseconds()})
 			closed++
 		}
-		if a.Config.Profile == "dedicated" {
-			localTargets := dedicatedLocalReleaseTargets(currentLocal)
-			for _, session := range localTargets {
-				latestLocal, _, latestKnown := a.hostRuntime().Sessions()
-				if !latestKnown {
-					return closed, closedLocalSessions, "STATION_SESSION_QUERY_FAILED", "session inventory became unavailable before local session release"
-				}
-				latestTargets := dedicatedLocalReleaseTargets(latestLocal)
-				if !sameSessionSnapshot(localTargets, latestTargets) {
-					return closed, closedLocalSessions, "STATION_SESSION_CHANGED", "local session inventory changed during Release"
-				}
-				if !sessionSnapshotContainsID(latestTargets, fmt.Sprint(session["id"])) {
-					continue
-				}
-				if err := a.helper(ctx, helperSessionRequest(session, false, 0, false)); err != nil {
-					latestLocal, _, latestKnown = a.hostRuntime().Sessions()
-					if !latestKnown {
-						return closed, closedLocalSessions, "STATION_SESSION_QUERY_FAILED", "session inventory became unavailable after local session release"
-					}
-					latestTargets = dedicatedLocalReleaseTargets(latestLocal)
-					if !sameSessionSnapshot(localTargets, latestTargets) {
-						return closed, closedLocalSessions, "STATION_SESSION_CHANGED", "local session inventory changed during Release"
-					}
-					if !sessionSnapshotContainsID(latestTargets, fmt.Sprint(session["id"])) {
-						closedLocalSessions++
-						continue
-					}
-					localTerminationRetryable = true
-					return closed, closedLocalSessions, "STATION_SESSION_TERMINATION_FAILED", "unable to close local session: " + err.Error()
-				}
-				closedLocalSessions++
-			}
-			remainingLocal, _, remainingKnown := a.hostRuntime().Sessions()
-			if !remainingKnown {
-				return closed, closedLocalSessions, "STATION_SESSION_QUERY_FAILED", "session inventory became unavailable after local session release"
-			}
-			remainingTargets := dedicatedLocalReleaseTargets(remainingLocal)
-			if !sameSessionSnapshot(localTargets, remainingTargets) {
-				return closed, closedLocalSessions, "STATION_SESSION_CHANGED", "local session inventory changed during Release"
-			}
-			if len(remainingTargets) > 0 {
-				localTerminationRetryable = true
-				return closed, closedLocalSessions, "STATION_SESSION_TERMINATION_FAILED", "a local non-LABUSER session remains active after Release"
-			}
-		}
-		return closed, closedLocalSessions, "", ""
+		return closed, "", ""
 	}()
 	if closeFailure != "" {
 		retryable := closeFailureCode == "STATION_RDP_CLIENT_STATE_UNKNOWN" ||
 			closeFailureCode == "STATION_SESSION_QUERY_FAILED" ||
-			closeFailureCode == "STATION_SESSION_CHANGED" ||
-			(closeFailureCode == "STATION_SESSION_TERMINATION_FAILED" && localTerminationRetryable) ||
 			closeFailureCode == "STATION_RELEASE_PROTECTED_SESSION_ACTIVE"
 		return 2, "", closeFailure, map[string]any{
 			"code": closeFailureCode, "retryable": retryable,
-			"closedLabuserSessions": terminated, "closedLocalSessions": closedLocal,
+			"closedLabuserSessions": terminated, "closedLocalSessions": 0,
 		}
 	}
 	rebootScheduled := false
@@ -1107,7 +1052,7 @@ func (a *Agent) release(ctx context.Context, args []string) (int, string, string
 		metadata := map[string]any{
 			"profile":               a.Config.Profile,
 			"closedLabuserSessions": terminated,
-			"closedLocalSessions":   closedLocal,
+			"closedLocalSessions":   0,
 			"fmuCleanupAttempted":   fmuCleanupAttempted,
 			"fmuCleanupCompleted":   fmuCleanupCompleted,
 			"retryable":             false,
@@ -1128,7 +1073,7 @@ func (a *Agent) release(ctx context.Context, args []string) (int, string, string
 			"kind":                  "release-session",
 			"timestamp":             time.Now().UTC().Format(time.RFC3339Nano),
 			"closedLabuserSessions": terminated,
-			"closedLocalSessions":   closedLocal,
+			"closedLocalSessions":   0,
 			"fmuCleanupAttempted":   fmuCleanupAttempted,
 			"fmuCleanupCompleted":   fmuCleanupCompleted,
 			"retryable":             false,
@@ -1192,7 +1137,7 @@ func (a *Agent) release(ctx context.Context, args []string) (int, string, string
 				recordReleaseEvent()
 				return 1, "station released; reboot deferred because session inventory is unavailable", "", releaseMetadata()
 			}
-			if len(local) == 0 && !hasLabUserRemote(remote) {
+			if len(local) == 0 && !hasRemoteDesktopSession(remote) {
 				break
 			}
 			if rebootTimeout == 0 || !time.Now().Before(deadline) {
@@ -1973,9 +1918,81 @@ func tinyDeskCloseCoordinatesConfigured(cfg config.Config) bool {
 	return len(cfg.Application.CloseCoordinates) > 0
 }
 
+func validateTinyDeskStartup() error {
+	sesman, err := os.ReadFile(xrdpSesmanPath)
+	if err != nil {
+		return fmt.Errorf("read XRDP session configuration: %w", err)
+	}
+	if err := validateXrdpUserWindowManager(string(sesman)); err != nil {
+		return err
+	}
+	if !rootOwnedXrdpDirectory(tinyDeskSessionHome) {
+		return errors.New("Tiny Desk login home must be protected by root")
+	}
+	if !rootOwnedXrdpExecutable(filepath.Join(tinyDeskSessionHome, tinyDeskUserWindowManager), tinyDeskStartWM) {
+		return errors.New("the managed labuser XRDP startwm.sh is missing or changed")
+	}
+	if !rootOwnedXrdpExecutable(filepath.Join(tinyDeskSessionHome, ".xsession"), tinyDeskXsession) {
+		return errors.New("the managed labuser .xsession is missing or changed")
+	}
+	return nil
+}
+
+// CheckTinyDesk verifies local prerequisites before opening a Guacamole session.
+func (a *Agent) CheckTinyDesk() error {
+	if a.Config.Profile == "fmu-only" {
+		return errors.New("the fmu-only profile has no Tiny Desk session")
+	}
+	if os.Geteuid() != 0 {
+		return errors.New("run tiny-desk check as root to verify labuser's private workspace")
+	}
+	if err := validateTinyDeskStartup(); err != nil {
+		return err
+	}
+	ids, err := lookupUserIDs("labuser")
+	if err != nil {
+		return err
+	}
+	for _, path := range tinyDeskWorkDirectories() {
+		info, err := os.Lstat(path)
+		if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+			return fmt.Errorf("%s must be a labuser directory with mode 0700", path)
+		}
+		stat := info.Sys().(*syscall.Stat_t)
+		if stat.Uid != ids.uid || stat.Gid != ids.gid {
+			return fmt.Errorf("%s must be owned by labuser and its primary group", path)
+		}
+	}
+	logPath := filepath.Join(tinyDeskWorkHome, ".xsession-errors")
+	if info, err := os.Lstat(logPath); err == nil {
+		if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Sys().(*syscall.Stat_t).Uid != ids.uid {
+			return fmt.Errorf("%s must be a labuser regular file with mode 0600", logPath)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	status := xrdpDisconnectedSessionPolicyStatus(xrdpSesmanPath)
+	if message, ok := status["message"].(string); ok {
+		return errors.New(message)
+	}
+	if !a.tinyDeskConfigurationReady() {
+		return errors.New("check XRDP Xorg and xauth setup, channel restrictions, application profile, Openbox, wmctrl, xdotool when configured, and the labuser password")
+	}
+	if !a.applicationAvailable() {
+		return errors.New("the configured Tiny Desk application is unavailable")
+	}
+	supervisor := a.hostRuntime().Supervisor()
+	if serviceState(supervisor, "xrdp.service") != "active" {
+		return errors.New("xrdp service is not active")
+	}
+	if supervisor.Name() == "systemd" && serviceState(supervisor, "xrdp-sesman.service") != "active" {
+		return errors.New("xrdp-sesman service is not active")
+	}
+	return nil
+}
+
 func (a *Agent) tinyDeskConfigurationReady() bool {
-	sessionPath := filepath.Join(tinyDeskSessionHome, ".xsession")
-	if !fileExists(sessionPath) || !executable("/usr/bin/openbox") || !executable("/usr/bin/wmctrl") || !executable("/usr/bin/labstationctl") {
+	if validateTinyDeskStartup() != nil || !executable("/usr/bin/openbox") || !executable("/usr/bin/wmctrl") || !executable("/usr/bin/labstationctl") {
 		return false
 	}
 	if tinyDeskCloseCoordinatesConfigured(a.Config) && !executable("/usr/bin/xdotool") {
@@ -1983,32 +2000,6 @@ func (a *Agent) tinyDeskConfigurationReady() bool {
 	}
 	account, err := user.Lookup("labuser")
 	if err != nil || account.HomeDir != tinyDeskSessionHome {
-		return false
-	}
-	managedRoot := filepath.Dir(tinyDeskSessionHome)
-	rootInfo, err := os.Lstat(managedRoot)
-	if err != nil || !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 || rootInfo.Mode().Perm() != 0755 {
-		return false
-	}
-	if stat, ok := rootInfo.Sys().(*syscall.Stat_t); !ok || stat.Uid != 0 {
-		return false
-	}
-	homeInfo, err := os.Lstat(tinyDeskSessionHome)
-	if err != nil || !homeInfo.IsDir() || homeInfo.Mode()&os.ModeSymlink != 0 || homeInfo.Mode().Perm() != 0755 {
-		return false
-	}
-	if stat, ok := homeInfo.Sys().(*syscall.Stat_t); !ok || stat.Uid != 0 {
-		return false
-	}
-	sessionInfo, err := os.Lstat(sessionPath)
-	if err != nil || !sessionInfo.Mode().IsRegular() || sessionInfo.Mode()&os.ModeSymlink != 0 || sessionInfo.Mode().Perm()&0022 != 0 {
-		return false
-	}
-	if stat, ok := sessionInfo.Sys().(*syscall.Stat_t); !ok || stat.Uid != 0 {
-		return false
-	}
-	data, err := os.ReadFile(sessionPath)
-	if err != nil || !strings.Contains(string(data), "export HOME="+tinyDeskWorkHome) || !strings.Contains(string(data), "openbox --config-file /usr/share/decentralabs/lab-station/tiny-desk-rc.xml") || !strings.Contains(string(data), "exec /usr/bin/labstationctl app launch") {
 		return false
 	}
 	errorLog, err := os.Readlink(filepath.Join(tinyDeskSessionHome, ".xsession-errors"))
@@ -2079,7 +2070,7 @@ func (a *Agent) tinyDeskConfigurationReady() bool {
 	if !channels || !multimon {
 		return false
 	}
-	sesman, err := os.ReadFile("/etc/xrdp/sesman.ini")
+	sesman, err := os.ReadFile(xrdpSesmanPath)
 	if err != nil {
 		return false
 	}

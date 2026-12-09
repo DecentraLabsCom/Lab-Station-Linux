@@ -23,7 +23,11 @@ if ! command -v xauth >/dev/null 2>&1; then
 fi
 printf 'Include /etc/ssh/sshd_config.d/*.conf\n' > /etc/ssh/sshd_config
 printf '[Globals]\nallow_channels=true\nallow_multimon=true\n' > /etc/xrdp/xrdp.ini
-printf '[Globals]\nEnableUserWindowManager=true\n\n[Security]\nXAuthorityInSystemDir=no\n\n[Xorg]\nparam=Xorg\nparam=-config\nparam=xrdp/xorg.conf\nparam=-noreset\nparam=-nolisten\nparam=tcp\nparam=-logfile\nparam=.xorgxrdp.%%s.log\n' > /etc/xrdp/sesman.ini
+printf '[Globals]\nEnableUserWindowManager=true\nUserWindowManager=startwm.sh\n\n[Security]\nXAuthorityInSystemDir=no\n\n[Xorg]\nparam=Xorg\nparam=-config\nparam=xrdp/xorg.conf\nparam=-noreset\nparam=-nolisten\nparam=tcp\nparam=-logfile\nparam=.xorgxrdp.%%s.log\n' > /etc/xrdp/sesman.ini
+
+# Other XRDP users continue to use the site's existing default script.
+printf '#!/bin/sh\nexit 0\n' > /etc/xrdp/startwm.sh
+cp /etc/xrdp/startwm.sh /tmp/labstation-original-startwm.sh
 
 cat > "$FAKE_BIN/systemctl" <<'EOF'
 #!/bin/sh
@@ -274,6 +278,8 @@ done
 id -nG labstation-fmu | tr ' ' '\n' | grep -qx labstation-fmu
 test -d /var/lib/decentralabs/lab-station/data/commands/inbox
 test "$(stat -c '%a' /var/lib/decentralabs/lab-station/data)" = 2770
+cmp /etc/xrdp/startwm.sh /tmp/labstation-original-startwm.sh
+test "$(stat -c '%u:%g:%a' /var/lib/decentralabs/lab-station/tiny-desk-session/startwm.sh)" = '0:0:755'
 test -f /var/lib/decentralabs/lab-station/tiny-desk-session/.xsession
 test "$(stat -c '%u:%g:%a' /var/lib/decentralabs/lab-station/tiny-desk-session)" = '0:0:755'
 test "$(stat -c '%u:%g:%a' /var/lib/decentralabs/lab-station/tiny-desk-session/.xsession)" = '0:0:755'
@@ -281,6 +287,9 @@ test "$(readlink /var/lib/decentralabs/lab-station/tiny-desk-session/.xsession-e
 test "$(readlink /var/lib/decentralabs/lab-station/tiny-desk-session/.Xauthority)" = '/var/lib/decentralabs/lab-station/tiny-desk-home/.Xauthority'
 LABUSER_UID=$(awk -F: '$1 == "labuser" { print $3 }' /etc/passwd)
 test "$(stat -c '%u:%a' /var/lib/decentralabs/lab-station/tiny-desk-home)" = "$LABUSER_UID:700"
+for dir in .ssh .cache tmp .config .local .local/share .local/state; do
+    test "$(stat -c '%u:%a' "/var/lib/decentralabs/lab-station/tiny-desk-home/$dir")" = "$LABUSER_UID:700"
+done
 test "$(awk -F: '$1 == "labuser" { print $6 }' /etc/passwd)" = '/var/lib/decentralabs/lab-station/tiny-desk-session'
 test "$(stat -c '%a' /usr/share/decentralabs/lab-station/app-profile.json)" = 644
 test "$(stat -c '%a' /usr/share/decentralabs/lab-station/tiny-desk-rc.xml)" = 644

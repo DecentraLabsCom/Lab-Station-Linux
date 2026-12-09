@@ -156,13 +156,10 @@ commands must carry their matching lease context. The Lab Manager operator
 Release action follows the same no-active-lease rule. It is also refused while
 any remote `labuser` session exists, even without a Station lease, because the
 Station cannot prove that session is unreserved; the refusal runs no FMU
-cleanup. Matching Dedicated reservation Release closes active local non-`labuser`
-seat sessions as well as its managed Tiny Desk X11 session, then restarts an
-installed FMU Executor to terminate all its sessions and clear temporary state.
-Administrative Dedicated Release closes the local non-`labuser` seat sessions
-when allowed by the existing lease and remote-session protections. A local
-`labuser` session remains signed in. Hybrid Release preserves local sessions. FMU cleanup
-failure makes Release fail. logind may report the seatless
+cleanup. Matching reservation Release closes managed Tiny Desk X11 sessions
+for `labuser` in both profiles. Other desktop sessions stay signed in.
+Release also restarts an installed FMU Executor to terminate its sessions and
+clear temporary state. FMU cleanup failure makes Release fail. logind may report the seatless
 `labuser` XRDP session as `Remote=no`; Lab Station still recognizes it as Tiny
 Desk. Seat-bound sessions remain under the local-session safety policy. Both
 paths use `labuser`, so disconnect provider maintenance sessions before a
@@ -245,9 +242,10 @@ status is still missing, Gateway can run the matching `release-session` after
 terminate the desktop if its orderly close still fails. If Station already
 closed the desktop but failed to report it, Gateway rechecks the session and
 its release remains safe to repeat.
-XRDP's 240-second
-disconnected-session limit is a host-wide hard fallback for all `xorgxrdp`
-sessions, leaving time for the Gateway retry to run first.
+Any XRDP disconnected-session timer is a host policy and can affect all XRDP
+users. Setup preserves that policy. Upgrades from packages that applied a
+Station-wide 240-second timer restore the original settings from the saved
+`sesman.ini` backup.
 
 This local 120-second grace does not clear a Gateway reservation lease, release
 energy policies, or stop an FMU. Reservation end still follows the matching
@@ -260,56 +258,96 @@ no reservation is active before ending the OS session.
 
 ### Configure Guacamole for Linux XRDP
 
-When creating the Gateway's Guacamole RDP connection for a Linux Lab Station,
-leave **Security mode** at its default (**Any**) and enable **Ignore server
-certificate**. Leave **Trust host certificate on first use** disabled and
-**Fingerprints of trusted host certificates** blank. XRDP generates a
-self-signed certificate during installation; this setting lets Guacamole
-connect without asking the teacher or technician to copy and pin its
-fingerprint. RDP still negotiates its security and encryption, but Guacamole
-does not verify the station's server identity. Use this setting only when the
-RDP connection is restricted to a trusted private laboratory network. For
-networks where server identity must be verified, leave **Ignore server
-certificate** disabled and set the station's verified SHA-256 fingerprint in
-**Fingerprints of trusted host certificates** instead. This guidance is
-specific to Linux XRDP, not a general change for Windows RDP connections.
+The isolated canary used Ubuntu 24.04.4 amd64, XRDP `0.9.24-4ubuntu0.1`,
+xorgxrdp `1:0.9.19-1`, Xorg `2:21.1.12-1ubuntu1.9`, and Guacamole's
+`guacamole/guacd:1.6.0` RDP client. It launched an X11 test app and reconnected
+to the same XRDP display and session PID after disconnecting. Test the actual
+browser-to-Gateway flow and the lab applications on your station before
+accepting the deployment. Install current distribution security updates and
+record the package versions you actually tested.
 
-This is a Guacamole connection setting; it is not changed by installing or
-updating Lab Station Linux. Apply it to the local RDP connection on each
-Gateway that provides access to the station.
-
-### Diagnose a black Tiny Desk screen
-
-XRDP starts Xorg before it runs the Tiny Desk `.xsession` launcher. If the
-session manager reports that Xorg timed out or exited, Chromium and the
-application launcher have not started yet; an empty `.xsession-errors` file is
-expected in that case. Inspect the Xorg log and session-manager journal first:
+On the Ubuntu station, verify the host and package versions before connecting:
 
 ```sh
-sudo find /var/lib/decentralabs/lab-station/tiny-desk-home -maxdepth 1 -type f -name '.xorgxrdp.*.log' -print
-sudo tail -n 100 /var/log/xrdp-sesman.log
-sudo tail -n 100 /var/lib/decentralabs/lab-station/tiny-desk-home/.xsession-errors
+sudo labstationctl tiny-desk check
+dpkg-query -W xrdp xorgxrdp xserver-xorg-core
+sudo -u xrdp test -r /etc/xrdp/key.pem
 ```
 
-On Ubuntu, Xsession may instead direct errors to a temporary file. When
-`/tmp/xsession-labuser` exists, read it as its owner:
+On the Gateway, confirm the Guacamole web application and `guacd` versions.
+The Gateway Compose deployment pins both at 1.6.0. Apply these settings to the
+station's Guacamole RDP connection.
+
+| Setting | Canary value |
+|---|---|
+| XRDP session type | Xorg |
+| Security mode | Any |
+| Disable Graphics Pipeline Extension | Enabled (`disable-gfx=true`) |
+| Disable audio, copying and pasting | Enabled (`disable-audio=true`, `disable-copy=true`, `disable-paste=true`) |
+| Drive, printing and microphone redirection | Disabled |
+| Color depth and resize | 24-bit, resize method unset |
+| Initial program | Blank |
+
+The canary used **Ignore server certificate** on an isolated network with a
+self-signed certificate. On the station's production connection, verify the
+server certificate or configure its verified SHA-256 fingerprint under
+**Fingerprints of trusted host certificates**. Keep the same Xorg session
+type and color depth across reconnects. XRDP's default Xorg session policy
+also permits a change in resolution. An administrator-defined policy can
+require other attributes to match. See the
+[Guacamole RDP parameter reference](https://guacamole.apache.org/doc/1.6.0/gug/configuring-guacamole.html).
+
+The canary reproduced an RDP negotiation failure before Xorg with GFX enabled,
+and with client audio and clipboard redirection enabled while server channels
+were disabled. Apply the connection settings above first if you see
+`xrdp_mcs_recv failed` before an Xorg session starts. Confirm a fresh start,
+disconnect and reconnect within 120 seconds, and a matching reservation
+Release. Record the display and session ID before and after reconnect and
+verify that any separate operator desktop stays usable.
+
+### Diagnose a black or grey Tiny Desk screen
+
+XRDP selects the root-managed `startwm.sh` in the protected login home of
+`labuser` using `EnableUserWindowManager=true` and
+`UserWindowManager=startwm.sh` in `sesman.ini`. That script switches to the
+private writable runtime home before running the managed `.xsession`. Tiny
+Desk starts directly without the distribution's generic Xsession hooks or
+desktop auto-detection. The runtime home contains `.ssh`, the XDG cache,
+configuration, data and state directories, and the session log. The XRDP
+Xorg and xauth shims redirect the log and Xauthority only for the managed UID.
+
+Setup leaves the global `/etc/xrdp/startwm.sh` in place and saves private
+backups of `xrdp.ini` and `sesman.ini` with the suffix
+`.decentralabs-lab-station.bak` before editing them. If a previous manual
+workaround modified the global startup script, review it against your
+distribution's or site's configuration. Schedule setup for a maintenance
+window if the host serves other XRDP users, because applying host-wide XRDP
+configuration restarts the services.
+
+Correlate the XRDP or Guacamole connection timestamp with the display number.
 
 ```sh
-sudo -u labuser tail -n 100 /tmp/xsession-labuser
+sudo journalctl --utc -u xrdp.service -u xrdp-sesman.service -o short-iso-precise --since '10 minutes ago'
+sudo tail -n 100 /var/log/xrdp.log /var/log/xrdp-sesman.log
+sudo -u labuser sh -c 'tail -n 100 /var/lib/decentralabs/lab-station/tiny-desk-home/.xsession-errors'
+sudo -u labuser find /var/lib/decentralabs/lab-station/tiny-desk-home -maxdepth 1 -name '.xorgxrdp.*.log' -type f -print
 ```
 
-The actual `labuser` session home is root-owned and read-only. Lab Station
-installs root-owned XRDP startup shims to put that account's Xauthority file
-and Xorg log in its private writable workspace. The XRDP session PATH is
-prefixed with the managed `xauth` shim, and the configured Xorg executable is
-wrapped; both shims pass through the original commands for other account UIDs.
-The original Xorg arguments and session PATH remain in the XRDP configuration.
-
-Upstream XRDP 0.9.17 ignores `XAuthorityInSystemDir`, so the presence of that
-option does not establish that its Xauthority file is writable. Similarly, a
-`status-json` readiness result checks the managed configuration; it does not
-prove that a Guacamole RDP desktop has completed an Xorg startup. Verify a real
-connection after installation, including any other XRDP accounts in use.
+- XRDP records negotiation, the Xorg start, display readiness and which
+  startup script ran. If `session-start` is missing for the attempt, inspect
+  those records and the Xorg log before looking at application startup.
+- The session log records `session-start`, `openbox-start`,
+  `window-manager-ready`, and `app-launch-start` with timestamps and the
+  display. Each application records process start, first window managed by
+  Openbox, and exit. Elapsed milliseconds accompany the launcher and
+  application stages. A process can start seconds before it opens a window,
+  and a window managed by Openbox can precede its first frame in Guacamole.
+  If an application delegates its window to another process group,
+  `application-window-unobserved` can appear after 45 seconds.
+- The Station operational log records the disconnect watch, its cancellation
+  on RDP traffic, controlled close attempts, and Release results. Use the
+  logind session ID and XRDP display in `xrdp-sesman.log` to confirm that a
+  client rejoined the existing session.
 
 ## Confirm Gateway trust and readiness
 
@@ -387,11 +425,9 @@ safely without terminating a local session; Windows uses the equivalent
 `AllowLocalSessionEviction=false` entry in `labstation/data/station-profile.ini`.
 Hybrid `--no-guard` is an explicit administrative bypass. Dedicated always
 shows its warning and observes the grace period, including when a silent or
-bypass option is supplied. Matching Dedicated reservation Release closes
-active local non-`labuser` seat sessions and the managed remote `labuser`
-session. Administrative Dedicated Release closes the local non-`labuser` seat
-sessions when allowed by the existing lease and remote-session protections. A
-local `labuser` session remains signed in. Hybrid Release preserves local sessions. Release then
+bypass option is supplied. Matching reservation Release closes the
+managed remote `labuser` Tiny Desk session and preserves other desktops in
+both profiles. Release then
 restarts an installed FMU Executor and clears temporary data. This service-wide
 cleanup can interrupt local FMU work. Release is rejected while a reservation or demo lease is active
 and is also blocked while any remote `labuser` session is present without a

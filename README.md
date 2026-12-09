@@ -61,6 +61,7 @@ Useful local checks:
 
 ```sh
 sudo labstationctl status-json
+sudo labstationctl tiny-desk check  # Graphical profiles
 sudo labstationctl energy audit
 sudo labstationctl local-mode status
 ```
@@ -86,10 +87,9 @@ available for Gateway's 180-second `release-session` retry instead of
 terminating it locally. The Gateway retry requests the same orderly Tiny Desk
 close and can terminate the disconnected desktop if that close still fails.
 If the desktop closed but Station could not report it, the Gateway command
-rechecks the session and remains safe to repeat. XRDP's 240-second
-disconnected-session limit is the operating-system fallback if those cleanup
-attempts cannot finish. The hard limit applies to all `xorgxrdp` sessions; it
-does not change reservation lease or FMU release timing.
+rechecks the session and remains safe to repeat. Reservation end closes only
+managed Tiny Desk sessions. The host administrator controls any host-wide
+XRDP disconnect timeout. See the [Guacamole canary recipe](docs/operator-runbook.md#configure-guacamole-for-linux-xrdp).
 
 ## Lab Gateway integration
 

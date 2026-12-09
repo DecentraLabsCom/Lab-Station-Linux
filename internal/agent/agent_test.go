@@ -584,21 +584,6 @@ func TestShutdownIdleGuardExplainsEveryActiveBlocker(t *testing.T) {
 	}
 }
 
-func TestDedicatedReleaseTargetsOnlyActiveNonLabuserLocalSessions(t *testing.T) {
-	sessions := []map[string]any{
-		{"id": "not-local", "kind": "remote", "user": "instructor", "active": true},
-		{"id": "ended", "kind": "local", "user": "instructor", "active": false},
-		{"id": "protected-labuser", "kind": "local", "user": "labuser", "active": true},
-		{"id": "empty-user", "kind": "local", "user": "  ", "active": true},
-		{"id": "instructor", "kind": "local", "user": " instructor ", "active": true},
-		{"id": "unknown-active", "kind": "local", "user": "student"},
-	}
-	targets := dedicatedLocalReleaseTargets(sessions)
-	if len(targets) != 2 || targets[0]["id"] != "instructor" || targets[1]["id"] != "unknown-active" {
-		t.Fatalf("dedicated release targets = %#v", targets)
-	}
-}
-
 func TestAgentStateAndPrivilegedHelpersFailClosedOnUnavailableResources(t *testing.T) {
 	stateDir := t.TempDir()
 	a := &Agent{Config: config.Config{StateDir: stateDir}, secretProbe: func() bool { return true }}
@@ -1302,91 +1287,24 @@ func TestReleaseFMUCleanupFailureBlocksRebootAndRequiresRecovery(t *testing.T) {
 	}
 }
 
-func TestReleaseRevalidatesDedicatedLocalSessionsAndReportsRecoveryState(t *testing.T) {
-	teacher := map[string]any{"id": "seat-1", "user": "teacher", "kind": "local", "active": true}
-	changedTeacher := map[string]any{"id": "seat-2", "user": "teacher", "kind": "local", "active": true}
-	cases := []struct {
-		name             string
-		runtime          *fakeRuntime
-		failTermination  bool
-		signOutOnFailure bool
-		wantCode         string
-		wantRetryable    bool
-		wantClosedLocal  int
-	}{
-		{
-			name:             "session exits despite helper reporting an error",
-			runtime:          &fakeRuntime{local: []map[string]any{teacher}, sessionsOK: true},
-			failTermination:  true,
-			signOutOnFailure: true,
-			wantClosedLocal:  1,
-		},
-		{
-			name:            "active session remains after termination failure",
-			runtime:         &fakeRuntime{local: []map[string]any{teacher}, sessionsOK: true},
-			failTermination: true,
-			wantCode:        "STATION_SESSION_TERMINATION_FAILED",
-			wantRetryable:   true,
-		},
-		{
-			name: "session inventory changes during termination",
-			runtime: &fakeRuntime{
-				sessionSnapshots: [][]map[string]any{{teacher}, {teacher}, {changedTeacher}},
-				sessionsOK:       true,
-			},
-			wantCode:      "STATION_SESSION_CHANGED",
-			wantRetryable: true,
-		},
-		{
-			name: "session inventory becomes unknown before termination",
-			runtime: &fakeRuntime{
-				sessionSnapshots:      [][]map[string]any{{teacher}, {teacher}, {teacher}},
-				sessionKnownSnapshots: []bool{true, true, false},
-				sessionsOK:            true,
-			},
-			wantCode:      "STATION_SESSION_QUERY_FAILED",
-			wantRetryable: true,
-		},
-		{
-			name: "session inventory becomes unknown after logout",
-			runtime: &fakeRuntime{
-				local:                 []map[string]any{teacher},
-				sessionKnownSnapshots: []bool{true, true, true, false},
-				sessionsOK:            true,
-			},
-			wantCode:        "STATION_SESSION_QUERY_FAILED",
-			wantRetryable:   true,
-			wantClosedLocal: 1,
-		},
-	}
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			a, _ := newTestAgent(t, "dedicated", testCase.runtime)
-			if testCase.failTermination {
-				baseHelper := a.runHelper
-				a.runHelper = func(ctx context.Context, request []byte) error {
-					var operation map[string]any
-					if err := json.Unmarshal(request, &operation); err != nil {
-						return err
-					}
-					if operation["operation"] == "terminate-session" {
-						if testCase.signOutOnFailure {
-							_ = baseHelper(ctx, request)
-						}
-						return errors.New("synthetic termination failure")
-					}
-					return baseHelper(ctx, request)
-				}
+func TestReservationReleaseOnlyClosesTinyDesk(t *testing.T) {
+	for _, profile := range []string{"dedicated", "hybrid"} {
+		t.Run(profile, func(t *testing.T) {
+			runtime := &fakeRuntime{
+				local: []map[string]any{{"id": "local-gnome", "user": "dcuserver", "kind": "local", "type": "wayland", "active": true}},
+				remote: []map[string]any{
+					{"id": "other-rdp", "user": "dcuserver", "kind": "remote", "type": "x11", "remote": true, "seat": ""},
+					{"id": "tiny-desk", "user": "labuser", "kind": "service", "type": "x11", "remote": false, "seat": ""},
+				},
+				sessionsOK: true,
 			}
-			result := a.Execute(context.Background(), "release-session-snapshot", "release-session", nil)
-			if testCase.wantCode == "" {
-				if result.ExitCode != 0 || result.Metadata["closedLocalSessions"] != testCase.wantClosedLocal {
-					t.Fatalf("Release should count the session that logged out during helper failure: %#v", result)
-				}
-				return
+			a, calls := newTestAgent(t, profile, runtime)
+			result := a.Execute(context.Background(), "release-tiny-desk-only", "release-session", nil)
+			if result.ExitCode != 0 || result.Metadata["closedLabuserSessions"] != 1 || result.Metadata["closedLocalSessions"] != 0 {
+				t.Fatalf("unexpected Release result: %#v", result)
 			}
-			if result.ExitCode != 2 || result.Metadata["code"] != testCase.wantCode || result.Metadata["retryable"] != testCase.wantRetryable || result.Metadata["closedLocalSessions"] != testCase.wantClosedLocal {
-				t.Fatalf("Release did not report the latest local session state: %#v", result)
+			if len(*calls) != 1 || (*calls)[0]["sessionId"] != "tiny-desk" {
+				t.Fatalf("Release targeted sessions outside Tiny Desk: %#v", *calls)
 			}
 		})
 	}
@@ -1414,6 +1332,18 @@ func TestReleaseReportsDeferredRebootOutcomesAndTimeout(t *testing.T) {
 		result := a.Execute(ctx, "release-reboot-cancel", "release-session", []string{"--reboot", "--reboot-timeout=5"})
 		if result.ExitCode != 1 || result.Metadata["rebootDeferred"] != true || result.Metadata["rebootReason"] != "reboot wait cancelled" {
 			t.Fatalf("canceled reboot wait was not reported as deferred: %#v", result)
+		}
+	})
+
+	t.Run("another remote desktop defers reboot", func(t *testing.T) {
+		runtime := &fakeRuntime{
+			remote:     []map[string]any{{"id": "rdp-operator", "user": "dcuserver", "kind": "remote", "type": "x11", "active": true}},
+			sessionsOK: true,
+		}
+		a, calls := newTestAgent(t, "dedicated", runtime)
+		result := a.Execute(context.Background(), "release-remote-desktop", "release-session", []string{"--reboot"})
+		if result.ExitCode != 1 || result.Metadata["rebootDeferred"] != true || len(*calls) != 0 {
+			t.Fatalf("Release did not preserve the operator's remote desktop: %#v, %#v", result, *calls)
 		}
 	})
 

@@ -1182,6 +1182,13 @@ func installTinyDeskSession(cfg config.Config) error {
 	if err := config.ValidateApplicationLaunches(cfg.Applications); err != nil {
 		return err
 	}
+	sesman, err := os.ReadFile(xrdpSesmanPath)
+	if err != nil {
+		return errors.New("sesman.ini is unavailable; install xrdp before enabling Tiny Desk")
+	}
+	if err := validateXrdpUserWindowManager(string(sesman)); err != nil {
+		return err
+	}
 	if err := configureTinyDeskRdp(); err != nil {
 		return err
 	}
@@ -1199,7 +1206,7 @@ func installTinyDeskSession(cfg config.Config) error {
 		return err
 	} else {
 		for _, entry := range entries {
-			if !oneOf(entry.Name(), ".xsession", ".xsession.sha256", ".xsession-errors", ".Xauthority") {
+			if !oneOf(entry.Name(), ".xsession", ".xsession.sha256", ".xsession-errors", ".Xauthority", tinyDeskUserWindowManager, tinyDeskUserWindowManager+".sha256") {
 				return fmt.Errorf("unexpected file in protected Tiny Desk home: %s", entry.Name())
 			}
 		}
@@ -1223,14 +1230,15 @@ func installTinyDeskSession(cfg config.Config) error {
 		return err
 	}
 	workHome := tinyDeskWorkHome
-	for _, directory := range []string{workHome, filepath.Join(workHome, ".cache"), filepath.Join(workHome, "tmp"), filepath.Join(workHome, ".config"), filepath.Join(workHome, ".local"), filepath.Join(workHome, ".local", "share")} {
+	for _, directory := range tinyDeskWorkDirectories() {
 		if err := ensureManagedDirectory(directory, userIDs.uid, userIDs.gid, 0700); err != nil {
 			return err
 		}
 	}
-	content := []byte("#!/bin/sh\nexport HOME=/var/lib/decentralabs/lab-station/tiny-desk-home\nexport TMPDIR=\"$HOME/tmp\"\nexport XDG_CACHE_HOME=\"$HOME/.cache\"\nexport XDG_CONFIG_HOME=\"$HOME/.config\"\nexport XDG_DATA_HOME=\"$HOME/.local/share\"\numask 077\n/usr/bin/openbox --config-file /usr/share/decentralabs/lab-station/tiny-desk-rc.xml &\nexec /usr/bin/labstationctl app launch\n")
-	sessionPath := filepath.Join(tinyDeskSessionHome, ".xsession")
-	if err := writeManagedConfig(sessionPath, string(content), 0755); err != nil {
+	if err := writeManagedConfig(filepath.Join(tinyDeskSessionHome, ".xsession"), tinyDeskXsession, 0755); err != nil {
+		return err
+	}
+	if err := writeManagedConfig(filepath.Join(tinyDeskSessionHome, tinyDeskUserWindowManager), tinyDeskStartWM, 0755); err != nil {
 		return err
 	}
 	errorLog := filepath.Join(tinyDeskSessionHome, ".xsession-errors")
@@ -1275,9 +1283,44 @@ func installTinyDeskSession(cfg config.Config) error {
 }
 
 const (
-	tinyDeskSessionHome = "/var/lib/decentralabs/lab-station/tiny-desk-session"
-	tinyDeskWorkHome    = "/var/lib/decentralabs/lab-station/tiny-desk-home"
+	tinyDeskSessionHome       = "/var/lib/decentralabs/lab-station/tiny-desk-session"
+	tinyDeskWorkHome          = "/var/lib/decentralabs/lab-station/tiny-desk-home"
+	tinyDeskUserWindowManager = "startwm.sh"
+	xrdpSesmanPath            = "/etc/xrdp/sesman.ini"
 )
+
+func tinyDeskWorkDirectories() []string {
+	directories := []string{tinyDeskWorkHome}
+	for _, name := range []string{".ssh", ".cache", "tmp", ".config", ".local", ".local/share", ".local/state"} {
+		directories = append(directories, filepath.Join(tinyDeskWorkHome, name))
+	}
+	return directories
+}
+
+// Only labuser's protected login home contains this script. The writable
+// runtime home is never used to look up shell profiles or Xsession hooks.
+const tinyDeskStartWM = `#!/bin/sh
+set -eu
+umask 077
+export HOME=` + tinyDeskWorkHome + `
+export TMPDIR="$HOME/tmp"
+export XDG_CACHE_HOME="$HOME/.cache"
+export XDG_CONFIG_HOME="$HOME/.config"
+export XDG_DATA_HOME="$HOME/.local/share"
+export XDG_STATE_HOME="$HOME/.local/state"
+export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
+cd "$HOME"
+exec >> "$HOME/.xsession-errors" 2>&1
+printf '%s tiny-desk stage=session-start display=%s session=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%S.%NZ')" "${DISPLAY:-unknown}" "${XDG_SESSION_ID:-unknown}"
+exec ` + tinyDeskSessionHome + `/.xsession
+`
+
+const tinyDeskXsession = `#!/bin/sh
+set -eu
+/usr/bin/openbox --config-file /usr/share/decentralabs/lab-station/tiny-desk-rc.xml &
+printf '%s tiny-desk stage=openbox-start display=%s session=%s pid=%s\n' "$(date -u '+%Y-%m-%dT%H:%M:%S.%NZ')" "${DISPLAY:-unknown}" "${XDG_SESSION_ID:-unknown}" "$!"
+exec /usr/bin/labstationctl app launch
+`
 
 type accountIDs struct{ uid, gid uint32 }
 
@@ -1296,27 +1339,34 @@ func ensureManagedDirectory(path string, uid, gid uint32, mode os.FileMode) erro
 	if !filepath.IsAbs(clean) {
 		return errors.New("managed directory must be an absolute path")
 	}
-	current := string(filepath.Separator)
-	for _, part := range strings.Split(strings.TrimPrefix(clean, current), current) {
+	const openDirectory = syscall.O_RDONLY | syscall.O_CLOEXEC | syscall.O_DIRECTORY | syscall.O_NOFOLLOW
+	root := string(filepath.Separator)
+	fd, err := syscall.Open(root, openDirectory, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = syscall.Close(fd) }()
+	for _, part := range strings.Split(strings.TrimPrefix(clean, root), root) {
 		if part == "" {
 			continue
 		}
-		current = filepath.Join(current, part)
-		info, err := os.Lstat(current)
-		if os.IsNotExist(err) {
-			if err := os.Mkdir(current, 0755); err != nil && !os.IsExist(err) {
+		next, err := syscall.Openat(fd, part, openDirectory, 0)
+		if errors.Is(err, syscall.ENOENT) {
+			if err := syscall.Mkdirat(fd, part, 0755); err != nil && !errors.Is(err, syscall.EEXIST) {
 				return err
 			}
-			info, err = os.Lstat(current)
+			next, err = syscall.Openat(fd, part, openDirectory, 0)
 		}
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("managed path component %s is not a plain directory", current)
+		if err != nil {
+			return fmt.Errorf("managed path component %s in %s is not a plain directory: %w", part, clean, err)
 		}
+		_ = syscall.Close(fd)
+		fd = next
 	}
-	if err := os.Chown(clean, int(uid), int(gid)); err != nil {
+	if err := syscall.Fchown(fd, int(uid), int(gid)); err != nil {
 		return err
 	}
-	return os.Chmod(clean, mode)
+	return syscall.Fchmod(fd, uint32(mode.Perm()))
 }
 
 func lookupUserIDs(name string) (accountIDs, error) {
@@ -1525,7 +1575,7 @@ func configureTinyDeskRdp() error {
 // configureTinyDeskSesman keeps labuser's Xauthority and Xorg log writable
 // while preserving the original XRDP commands for other accounts.
 func configureTinyDeskSesman() error {
-	path := "/etc/xrdp/sesman.ini"
+	path := xrdpSesmanPath
 	original, err := os.ReadFile(path)
 	if err != nil {
 		return errors.New("sesman.ini is unavailable; install xrdp before enabling Tiny Desk")
@@ -1547,8 +1597,22 @@ func configureTinyDeskSesman() error {
 		if strings.TrimSpace(string(previous)) != hex.EncodeToString(digest[:]) {
 			return errors.New("sesman.ini changed after Lab Station configured it; review the file and backup before retrying setup")
 		}
+		// Reapply the current managed changes to the saved host configuration.
+		// Installations which had a Station-imposed disconnect timer recover
+		// the operator's original host-wide policy during setup.
+		info, statErr := os.Lstat(backup)
+		if statErr != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Sys().(*syscall.Stat_t).Uid != 0 {
+			return errors.New("sesman.ini backup must be a private root-owned regular file")
+		}
+		original, err = os.ReadFile(backup)
+		if err != nil {
+			return err
+		}
 	} else if !os.IsNotExist(readErr) {
 		return readErr
+	}
+	if err := validateXrdpUserWindowManager(string(original)); err != nil {
+		return err
 	}
 	updatedText, originalXorg, originalPath, err := transformXrdpSesmanConfig(string(original))
 	if err != nil {

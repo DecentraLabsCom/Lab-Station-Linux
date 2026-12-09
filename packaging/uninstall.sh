@@ -133,6 +133,7 @@ if [ -f "$TINY_DESK_CONFIG" ] && [ -f "$TINY_DESK_MARKER" ]; then
     fi
 fi
 SESSION_HOME=/var/lib/decentralabs/lab-station/tiny-desk-session
+managed_remove "$SESSION_HOME/startwm.sh"
 managed_remove "$SESSION_HOME/.xsession"
 if [ "$(readlink "$SESSION_HOME/.xsession-errors" 2>/dev/null || true)" = /var/lib/decentralabs/lab-station/tiny-desk-home/.xsession-errors ]; then
     rm -f "$SESSION_HOME/.xsession-errors"

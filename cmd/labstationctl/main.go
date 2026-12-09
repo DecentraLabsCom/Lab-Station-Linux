@@ -39,11 +39,21 @@ func runCLI(args []string) int {
 	if command == "app" && len(args) > 1 {
 		switch args[1] {
 		case "launch":
+			started := time.Now()
+			logTinyDeskStage("app-launch-start", started, "")
 			profile, err := loadApplicationProfile("/usr/share/decentralabs/lab-station/app-profile.json")
-			if err != nil || launchApplication(profile) != nil {
-				fmt.Fprintln(os.Stderr, "application launch failed")
+			if err != nil {
+				logTinyDeskStage("app-profile-failed", started, "")
+				fmt.Fprintln(os.Stderr, err)
 				return 2
 			}
+			logTinyDeskStage("app-profile-loaded", started, "")
+			if err := launchApplication(profile); err != nil {
+				logTinyDeskStage("app-launch-failed", started, "")
+				fmt.Fprintln(os.Stderr, err)
+				return 2
+			}
+			logTinyDeskStage("app-launch-exit", started, "")
 			return 0
 		case "apply":
 			cfgPath := os.Getenv("LABSTATION_CONFIG")
@@ -76,6 +86,17 @@ func runCLI(args []string) int {
 	}
 	instance := agent.New(cfg)
 	switch command {
+	case "tiny-desk":
+		if len(args) != 2 || args[1] != "check" {
+			fmt.Fprintln(os.Stderr, "usage: labstationctl tiny-desk check")
+			return 2
+		}
+		if err := instance.CheckTinyDesk(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		fmt.Println("Tiny Desk host prerequisites passed. Confirm startup and reconnect through Guacamole.")
+		return 0
 	case "config-check":
 		fmt.Println("station configuration valid")
 		return 0
@@ -186,6 +207,7 @@ func launchApplicationAt(profile applicationProfile, applicationsRoot string) er
 		return fmt.Errorf("application catalog is unavailable")
 	}
 	type launch struct {
+		id               string
 		command          string
 		args             []string
 		closeCoordinates []int
@@ -216,10 +238,15 @@ func launchApplicationAt(profile applicationProfile, applicationsRoot string) er
 		if statErr != nil || info.IsDir() || info.Mode()&0111 == 0 {
 			return fmt.Errorf("application %s is not executable", application.ID)
 		}
-		launches = append(launches, launch{command: resolved, args: application.Args, closeCoordinates: application.CloseCoordinates})
+		launches = append(launches, launch{id: application.ID, command: resolved, args: application.Args, closeCoordinates: application.CloseCoordinates})
 	}
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGUSR1)
+	defer signal.Stop(signals)
 	children := make([]*exec.Cmd, 0, len(launches))
+	probes := make([]tinyDeskWindowProbe, 0, len(launches))
 	for _, item := range launches {
+		started := time.Now()
 		child := exec.Command(item.command, item.args...)
 		child.Env = applicationLaunchEnvironment()
 		child.Stdin = os.Stdin
@@ -227,6 +254,7 @@ func launchApplicationAt(profile applicationProfile, applicationsRoot string) er
 		child.Stderr = os.Stderr
 		child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		if err := child.Start(); err != nil {
+			logTinyDeskStage("application-start-failed", started, fmt.Sprintf("application=%q", item.id))
 			processGroupIDs := make([]int, 0, len(children))
 			for _, started := range children {
 				processGroupIDs = append(processGroupIDs, started.Process.Pid)
@@ -236,18 +264,27 @@ func launchApplicationAt(profile applicationProfile, applicationsRoot string) er
 			return err
 		}
 		children = append(children, child)
+		probes = append(probes, tinyDeskWindowProbe{id: item.id, pid: child.Process.Pid, started: started})
+		logTinyDeskStage("application-process-started", started, fmt.Sprintf("application=%q pid=%d", item.id, child.Process.Pid))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if os.Getenv("DISPLAY") != "" {
+		go observeTinyDeskWindows(ctx, append([]tinyDeskWindowProbe(nil), probes...))
 	}
 	type waitResult struct {
 		child *exec.Cmd
 		err   error
 	}
 	results := make(chan waitResult, len(children))
-	for _, child := range children {
-		go func(child *exec.Cmd) { results <- waitResult{child: child, err: child.Wait()} }(child)
+	for index, child := range children {
+		probe := probes[index]
+		go func(child *exec.Cmd) {
+			err := child.Wait()
+			logTinyDeskStage("application-process-exit", probe.started, fmt.Sprintf("application=%q pid=%d exit_code=%d", probe.id, probe.pid, child.ProcessState.ExitCode()))
+			results <- waitResult{child: child, err: err}
+		}(child)
 	}
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGUSR1)
-	defer signal.Stop(signals)
 	remaining := len(children)
 	var firstErr error
 	for remaining > 0 {
@@ -282,8 +319,10 @@ func launchApplicationAt(profile applicationProfile, applicationsRoot string) er
 
 func applicationLaunchEnvironment() []string {
 	env := []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8", "HOME=" + os.Getenv("HOME"), "DISPLAY=" + os.Getenv("DISPLAY"), "XAUTHORITY=" + os.Getenv("XAUTHORITY")}
-	if tempDir := os.Getenv("TMPDIR"); tempDir != "" {
-		env = append(env, "TMPDIR="+tempDir)
+	for _, key := range []string{"TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"} {
+		if value := os.Getenv(key); value != "" {
+			env = append(env, key+"="+value)
+		}
 	}
 	return env
 }
@@ -382,5 +421,5 @@ func submitQueue(cfg config.Config, args []string) error {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: labstationctl <status-json|identity|heartbeat|local-mode|prepare-session|release-session|power|setup|config-check|app apply|camera>")
+	fmt.Fprintln(os.Stderr, "usage: labstationctl <status-json|identity|heartbeat|local-mode|prepare-session|release-session|power|setup|config-check|app apply|tiny-desk check|camera>")
 }

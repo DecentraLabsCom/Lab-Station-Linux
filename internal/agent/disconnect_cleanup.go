@@ -110,6 +110,9 @@ func (a *Agent) enforceReservationDisconnectClose(ctx context.Context) error {
 		return errors.New("RDP connection state is unavailable")
 	}
 	if connected {
+		if watch != nil {
+			a.log("tiny-desk-disconnect-watch-cleared", map[string]any{"generation": identity.Generation, "sessionId": tinyDeskSessions[0]["id"], "reason": "rdp-client-connected"})
+		}
 		return clearReservationDisconnectWatch(a.Config.StateDir)
 	}
 
@@ -119,7 +122,13 @@ func (a *Agent) enforceReservationDisconnectClose(ctx context.Context) error {
 			reservationDisconnectIdentity: identity,
 			DisconnectedAt:                now.Format(time.RFC3339Nano),
 		}
-		return saveReservationDisconnectWatch(a.Config.StateDir, watch)
+		if err := saveReservationDisconnectWatch(a.Config.StateDir, watch); err != nil {
+			return err
+		}
+		a.log("tiny-desk-rdp-disconnected", map[string]any{
+			"generation": identity.Generation, "sessionId": tinyDeskSessions[0]["id"], "reconnectGraceSeconds": tinyDeskDisconnectGraceSeconds,
+		})
+		return nil
 	}
 	disconnectedAt, err := parseUTC(watch.DisconnectedAt)
 	if err != nil {
@@ -143,6 +152,10 @@ func (a *Agent) enforceReservationDisconnectClose(ctx context.Context) error {
 		return err
 	}
 
+	a.log("tiny-desk-disconnect-close-attempt", map[string]any{
+		"generation": identity.Generation, "sessionId": tinyDeskSessions[0]["id"], "attempt": watch.AttemptCount,
+		"disconnectedMs": now.Sub(disconnectedAt).Milliseconds(),
+	})
 	closeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	closeErr := a.helper(closeCtx, helperSessionRequest(tinyDeskSessions[0], true, a.Config.Application.CloseTimeoutSeconds, false))
 	cancel()
@@ -175,6 +188,7 @@ func (a *Agent) recordReservationDisconnectClose(identity reservationDisconnectI
 	if err := atomicJSON(filepath.Join(a.Config.StateDir, "reservation-disconnect-close.json"), record); err != nil {
 		return err
 	}
+	a.log("tiny-desk-disconnect-close-completed", map[string]any{"generation": identity.Generation, "method": method})
 	return clearReservationDisconnectWatch(a.Config.StateDir)
 }
 

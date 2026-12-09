@@ -10,12 +10,11 @@ import (
 )
 
 const (
-	tinyDeskXauthShimDir                    = "/usr/lib/decentralabs/lab-station/xrdp-auth-bin"
-	tinyDeskXorgShimPath                    = "/usr/lib/decentralabs/lab-station/xrdp-xorg"
-	defaultXrdpSessionPath                  = "/sbin:/bin:/usr/bin:/usr/local/bin"
-	xrdpOriginalXorgKey                     = "LABSTATION_XORG_EXEC"
-	tinyDeskDisconnectGraceSeconds          = 120
-	tinyDeskDisconnectedSessionLimitSeconds = 240
+	tinyDeskXauthShimDir           = "/usr/lib/decentralabs/lab-station/xrdp-auth-bin"
+	tinyDeskXorgShimPath           = "/usr/lib/decentralabs/lab-station/xrdp-xorg"
+	defaultXrdpSessionPath         = "/sbin:/bin:/usr/bin:/usr/local/bin"
+	xrdpOriginalXorgKey            = "LABSTATION_XORG_EXEC"
+	tinyDeskDisconnectGraceSeconds = 120
 )
 
 func xrdpIDExecutable() (string, error) {
@@ -38,7 +37,7 @@ func rootOwnedXrdpDirectory(path string) bool {
 	}
 	for {
 		info, err := os.Lstat(path)
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0022 != 0 {
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0022 != 0 || info.Mode().Perm()&0001 == 0 {
 			return false
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
@@ -55,7 +54,7 @@ func rootOwnedXrdpDirectory(path string) bool {
 
 func rootOwnedXrdpExecutable(path, expected string) bool {
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0111 == 0 || info.Mode().Perm()&0022 != 0 {
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0005 != 0005 || info.Mode().Perm()&0022 != 0 {
 		return false
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
@@ -79,6 +78,42 @@ func xrdpSessionHasXauth(searchPath, workingDirectory string) bool {
 		}
 	}
 	return false
+}
+
+func validateXrdpUserWindowManager(input string) error {
+	enabled, script := "", ""
+	seenGlobals := false
+	section := ""
+	for _, line := range strings.Split(input, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
+			if section == "globals" {
+				if seenGlobals {
+					return fmt.Errorf("sesman.ini has multiple [Globals] sections")
+				}
+				seenGlobals = true
+			}
+			continue
+		}
+		if section != "globals" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "enableuserwindowmanager":
+			enabled = strings.ToLower(strings.TrimSpace(value))
+		case "userwindowmanager":
+			script = strings.TrimSpace(value)
+		}
+	}
+	if !oneOf(enabled, "true", "1", "yes") || script != tinyDeskUserWindowManager {
+		return fmt.Errorf("sesman.ini [Globals] must enable EnableUserWindowManager and set UserWindowManager=%s for labuser; review the host policy", tinyDeskUserWindowManager)
+	}
+	return nil
 }
 
 // transformXrdpSesmanConfig preserves the configured Xorg arguments and the
@@ -119,6 +154,8 @@ func transformXrdpSesmanConfig(input string) (string, string, string, error) {
 			continue
 		}
 		switch {
+		case strings.EqualFold(key, "HOME"):
+			return "", "", "", fmt.Errorf("sesman.ini has a global HOME; review it before configuring Tiny Desk")
 		case strings.EqualFold(key, "XAUTHORITY"):
 			return "", "", "", fmt.Errorf("sesman.ini has a global XAUTHORITY; review it before configuring Tiny Desk")
 		case strings.EqualFold(key, "PATH"):
@@ -198,90 +235,7 @@ func transformXrdpSesmanConfig(input string) (string, string, string, error) {
 			lines = append(output, lines[sessionEnd:]...)
 		}
 	}
-	updated, err := transformXrdpDisconnectedSessionPolicy(strings.Join(lines, "\n"))
-	if err != nil {
-		return "", "", "", err
-	}
-	return updated, xorgValue, pathValue, nil
-}
-
-// transformXrdpDisconnectedSessionPolicy keeps XRDP sessions available for a
-// short reconnect window, then lets sesman terminate the disconnected Xorg
-// session. The policy is host-wide for xorgxrdp sessions.
-func transformXrdpDisconnectedSessionPolicy(input string) (string, error) {
-	lines := strings.Split(input, "\n")
-	section := ""
-	sessionsSections := 0
-	sessionsEnd := -1
-	killIndex, limitIndex := -1, -1
-	for index, line := range lines {
-		value := strings.TrimSpace(line)
-		if strings.HasPrefix(value, "[") && strings.HasSuffix(value, "]") {
-			if section == "sessions" && sessionsEnd == -1 {
-				sessionsEnd = index
-			}
-			section = strings.ToLower(strings.TrimSpace(value[1 : len(value)-1]))
-			if section == "sessions" {
-				sessionsSections++
-			}
-			continue
-		}
-		if section != "sessions" || strings.HasPrefix(value, "#") || strings.HasPrefix(value, ";") {
-			continue
-		}
-		key, _, ok := strings.Cut(value, "=")
-		if !ok {
-			continue
-		}
-		switch strings.ToLower(strings.TrimSpace(key)) {
-		case "killdisconnected":
-			if killIndex != -1 {
-				return "", fmt.Errorf("sesman.ini has multiple KillDisconnected entries")
-			}
-			killIndex = index
-		case "disconnectedtimelimit":
-			if limitIndex != -1 {
-				return "", fmt.Errorf("sesman.ini has multiple DisconnectedTimeLimit entries")
-			}
-			limitIndex = index
-		}
-	}
-	if sessionsSections > 1 {
-		return "", fmt.Errorf("sesman.ini has multiple [Sessions] sections")
-	}
-	if sessionsSections == 0 {
-		if len(lines) > 0 && lines[len(lines)-1] == "" {
-			lines = lines[:len(lines)-1]
-		}
-		lines = append(lines, "[Sessions]", "KillDisconnected=true", fmt.Sprintf("DisconnectedTimeLimit=%d", tinyDeskDisconnectedSessionLimitSeconds), "")
-		return strings.Join(lines, "\n"), nil
-	}
-
-	if killIndex != -1 {
-		lines[killIndex] = "KillDisconnected=true"
-	}
-	if limitIndex != -1 {
-		lines[limitIndex] = fmt.Sprintf("DisconnectedTimeLimit=%d", tinyDeskDisconnectedSessionLimitSeconds)
-	}
-	if sessionsEnd == -1 {
-		sessionsEnd = len(lines)
-		if len(lines) > 0 && lines[len(lines)-1] == "" {
-			sessionsEnd--
-		}
-	}
-	var additions []string
-	if killIndex == -1 {
-		additions = append(additions, "KillDisconnected=true")
-	}
-	if limitIndex == -1 {
-		additions = append(additions, fmt.Sprintf("DisconnectedTimeLimit=%d", tinyDeskDisconnectedSessionLimitSeconds))
-	}
-	if len(additions) > 0 {
-		updated := append([]string{}, lines[:sessionsEnd]...)
-		updated = append(updated, additions...)
-		lines = append(updated, lines[sessionsEnd:]...)
-	}
-	return strings.Join(lines, "\n"), nil
+	return strings.Join(lines, "\n"), xorgValue, pathValue, nil
 }
 
 func parseXrdpDisconnectedSessionPolicy(input string) (killDisconnected, hasKillDisconnected bool, limitSeconds int, hasLimitSeconds bool, err error) {
@@ -363,11 +317,10 @@ func xrdpDisconnectedSessionPolicyStatus(path string) map[string]any {
 	if hasLimitSeconds {
 		status["limitSeconds"] = limitSeconds
 	}
-	configured := hasKillDisconnected && killDisconnected && hasLimitSeconds && limitSeconds == tinyDeskDisconnectedSessionLimitSeconds
-	status["configured"] = configured
-	status["ready"] = configured
-	if !configured {
-		status["message"] = fmt.Sprintf("expected KillDisconnected=true and DisconnectedTimeLimit=%d; Lab Station closes Tiny Desk after %d seconds", tinyDeskDisconnectedSessionLimitSeconds, tinyDeskDisconnectGraceSeconds)
+	status["configured"] = hasKillDisconnected || hasLimitSeconds
+	status["ready"] = !killDisconnected || (hasLimitSeconds && limitSeconds > tinyDeskDisconnectGraceSeconds)
+	if status["ready"] == false {
+		status["message"] = fmt.Sprintf("host XRDP disconnect policy may end sessions during the %d-second Tiny Desk reconnect window", tinyDeskDisconnectGraceSeconds)
 	}
 	return status
 }

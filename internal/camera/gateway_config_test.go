@@ -1,6 +1,7 @@
 package camera
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -66,5 +67,64 @@ func TestConfigureCameraAddressesFailsClosedWhenGatewayDiscoveryIsInvalid(t *tes
 	err := configureCameraAddresses(&Settings{}, "https://gateway.example")
 	if err == nil || !strings.Contains(err.Error(), "supply --gateway-ip") {
 		t.Fatalf("invalid discovery error = %v", err)
+	}
+}
+
+func TestConfigureCameraAddressesUsesGatewayObservedLocalStationAddress(t *testing.T) {
+	previousFetch, previousInput := fetchCameraNetworkDocument, cameraInputAvailable
+	t.Cleanup(func() {
+		fetchCameraNetworkDocument = previousFetch
+		cameraInputAvailable = previousInput
+	})
+	cameraInputAvailable = func() bool { return false }
+	stationIP := privateIPv4ForCameraTest(t)
+	gatewayIP := "10.192.38.243"
+	if gatewayIP == stationIP {
+		gatewayIP = "10.192.38.244"
+	}
+	fetchCameraNetworkDocument = func(string) (gatewaynetwork.Document, error) {
+		return gatewaynetwork.Document{
+			CameraGatewaySourceIP: gatewayIP,
+			ObservedStationIP:     stationIP,
+		}, nil
+	}
+	settings := Settings{}
+	if err := configureCameraAddresses(&settings, "https://gateway.example"); err != nil {
+		t.Fatal(err)
+	}
+	if settings.GatewayIP != gatewayIP || settings.StationIP != stationIP {
+		t.Fatalf("discovered camera addresses = Gateway %q, Station %q", settings.GatewayIP, settings.StationIP)
+	}
+}
+
+func TestConfigureCameraAddressesReportsFetchFailureAndMissingStationFallback(t *testing.T) {
+	previousFetch, previousInput := fetchCameraNetworkDocument, cameraInputAvailable
+	t.Cleanup(func() {
+		fetchCameraNetworkDocument = previousFetch
+		cameraInputAvailable = previousInput
+	})
+	cameraInputAvailable = func() bool { return false }
+	fetchCameraNetworkDocument = func(string) (gatewaynetwork.Document, error) {
+		return gatewaynetwork.Document{}, errors.New("TLS unavailable")
+	}
+	if err := configureCameraAddresses(&Settings{}, "https://gateway.example"); err == nil || !strings.Contains(err.Error(), "TLS unavailable") {
+		t.Fatalf("Gateway fetch error = %v", err)
+	}
+
+	fetchCameraNetworkDocument = func(string) (gatewaynetwork.Document, error) {
+		t.Fatal("a configured Gateway source must not trigger discovery")
+		return gatewaynetwork.Document{}, nil
+	}
+	settings := Settings{GatewayIP: "10.192.38.243"}
+	if err := configureCameraAddresses(&settings, ""); err == nil || !strings.Contains(err.Error(), "supply --station-ip") {
+		t.Fatalf("missing Station address error = %v", err)
+	}
+}
+
+func TestIsLocalStationIPRejectsMalformedAndPublicAddresses(t *testing.T) {
+	for _, value := range []string{"not-an-address", "8.8.8.8"} {
+		if isLocalStationIP(value) {
+			t.Errorf("isLocalStationIP(%q) = true", value)
+		}
 	}
 }

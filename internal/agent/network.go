@@ -23,9 +23,24 @@ var sshSourcePath = "/etc/decentralabs/lab-station/gateway-ssh-source"
 var rdpRulesPath = "/etc/decentralabs/lab-station/gateway-rdp.nft"
 var networkLockPath = "/run/decentralabs-labstation-network.lock"
 var xrdpConfigPath = "/etc/xrdp/xrdp.ini"
+var systemdNetworkUnitPath = "/etc/systemd/system/" + networkUnit + ".service"
+var openRCNetworkUnitPath = "/etc/init.d/" + networkUnit
 
 var fetchStationNetworkDocument = gatewaynetwork.Fetch
 var verifyStationRoute = checkStationRoute
+var networkCommandRun = func(name string, args ...string) error {
+	return exec.Command(name, args...).Run()
+}
+var networkCommandOutput = func(name string, args ...string) ([]byte, error) {
+	return exec.Command(name, args...).Output()
+}
+var networkFirewallCheck = func(rules string) ([]byte, error) {
+	command := exec.Command("nft", "-c", "-f", "-")
+	command.Stdin = strings.NewReader(rules)
+	return command.CombinedOutput()
+}
+var networkCommandLookPath = exec.LookPath
+var networkDetectSupervisor = host.DetectSupervisor
 
 const networkUnit = "decentralabs-labstation-network"
 
@@ -242,20 +257,18 @@ func writeSSHSource(source string) error {
 }
 
 func checkRDPFirewall(rules string) error {
-	command := exec.Command("nft", "-c", "-f", "-")
-	command.Stdin = strings.NewReader(rules)
-	if output, err := command.CombinedOutput(); err != nil {
+	if output, err := networkFirewallCheck(rules); err != nil {
 		return fmt.Errorf("nftables rule validation failed (%w): %s", err, strings.TrimSpace(string(output)))
 	}
 	return nil
 }
 
 func installRDPFirewall(rules string) error {
-	nft, err := exec.LookPath("nft")
+	nft, err := networkCommandLookPath("nft")
 	if err != nil || strings.ContainsAny(nft, " \t\r\n") || !strings.HasPrefix(nft, "/") {
 		return errors.New("nftables must be installed as a system executable")
 	}
-	supervisor := host.DetectSupervisor()
+	supervisor := networkDetectSupervisor()
 	if supervisor == nil {
 		return errors.New("XRDP firewall persistence requires systemd or OpenRC")
 	}
@@ -268,31 +281,31 @@ func installRDPFirewall(rules string) error {
 	switch supervisor.Name() {
 	case "systemd":
 		unit := "[Unit]\nDescription=Lab Station XRDP source scope\nAfter=nftables.service\nPartOf=nftables.service\nBefore=xrdp.service\n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=" + nft + " -f " + rdpRulesPath + "\n\n[Install]\nWantedBy=multi-user.target\n"
-		if err := writeManagedConfig("/etc/systemd/system/"+networkUnit+".service", unit, 0644); err != nil {
+		if err := writeManagedConfig(systemdNetworkUnitPath, unit, 0644); err != nil {
 			return err
 		}
-		if err := exec.Command("systemctl", "daemon-reload").Run(); err != nil {
+		if err := networkCommandRun("systemctl", "daemon-reload"); err != nil {
 			return err
 		}
 		manager = "systemctl"
 		enable, restart, disable = []string{"enable", networkUnit}, []string{"restart", networkUnit}, []string{"disable", networkUnit}
 	case "openrc":
 		script := "#!/sbin/openrc-run\ndescription=\"Lab Station XRDP source scope\"\ndepend() { use nftables; before xrdp; }\nstart() { " + nft + " -f " + rdpRulesPath + "; }\nstop() { return 0; }\n"
-		if err := writeManagedConfig("/etc/init.d/"+networkUnit, script, 0755); err != nil {
+		if err := writeManagedConfig(openRCNetworkUnitPath, script, 0755); err != nil {
 			return err
 		}
-		if err := exec.Command("rc-update", "add", networkUnit, "default").Run(); err != nil {
+		if err := networkCommandRun("rc-update", "add", networkUnit, "default"); err != nil {
 			return err
 		}
 		if err := writeManagedConfig(rdpRulesPath, rules, 0600); err != nil {
 			if len(previous) == 0 {
-				_ = exec.Command("rc-update", "del", networkUnit, "default").Run()
+				_ = networkCommandRun("rc-update", "del", networkUnit, "default")
 			}
 			return err
 		}
-		if err := exec.Command("rc-service", networkUnit, "restart").Run(); err != nil {
+		if err := networkCommandRun("rc-service", networkUnit, "restart"); err != nil {
 			if len(previous) == 0 {
-				_ = exec.Command("rc-update", "del", networkUnit, "default").Run()
+				_ = networkCommandRun("rc-update", "del", networkUnit, "default")
 			}
 			return errors.Join(err, restoreRDPRules(previous))
 		}
@@ -304,9 +317,9 @@ func installRDPFirewall(rules string) error {
 		return err
 	}
 	for _, args := range [][]string{enable, restart} {
-		if err := exec.Command(manager, args...).Run(); err != nil {
+		if err := networkCommandRun(manager, args...); err != nil {
 			if len(previous) == 0 {
-				_ = exec.Command(manager, disable...).Run()
+				_ = networkCommandRun(manager, disable...)
 			}
 			return errors.Join(fmt.Errorf("could not load the Lab Station XRDP scope: %w", err), restoreRDPRules(previous))
 		}
@@ -343,25 +356,25 @@ func clearNetworkScopes(cfg config.Config) error {
 	if rules == nil {
 		return nil
 	}
-	supervisor := host.DetectSupervisor()
+	supervisor := networkDetectSupervisor()
 	if supervisor == nil {
 		return errors.New("could not identify the firewall service supervisor")
 	}
 	if supervisor.Name() == "systemd" {
-		if err := exec.Command("systemctl", "disable", "--now", networkUnit).Run(); err != nil {
+		if err := networkCommandRun("systemctl", "disable", "--now", networkUnit); err != nil {
 			return err
 		}
 	} else {
-		if err := exec.Command("rc-service", networkUnit, "stop").Run(); err != nil {
+		if err := networkCommandRun("rc-service", networkUnit, "stop"); err != nil {
 			return err
 		}
-		if err := exec.Command("rc-update", "del", networkUnit, "default").Run(); err != nil {
+		if err := networkCommandRun("rc-update", "del", networkUnit, "default"); err != nil {
 			return err
 		}
 	}
-	if err := exec.Command("nft", "delete", "table", "inet", "decentralabs_labstation_rdp").Run(); err != nil {
+	if err := networkCommandRun("nft", "delete", "table", "inet", "decentralabs_labstation_rdp"); err != nil {
 		// Deleting a table that is already absent is idempotent.
-		if out, listErr := exec.Command("nft", "list", "tables").Output(); listErr != nil ||
+		if out, listErr := networkCommandOutput("nft", "list", "tables"); listErr != nil ||
 			strings.Contains(string(out), "table inet decentralabs_labstation_rdp\n") {
 			return err
 		}

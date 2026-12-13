@@ -28,6 +28,53 @@ func TestDefaultsAreSafeAndPortable(t *testing.T) {
 		t.Fatalf("unexpected session defaults: %#v", cfg)
 	}
 }
+
+func TestNormalizeGatewayConfigURLAcceptsOnlyTrustedOriginInputs(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+		valid bool
+	}{
+		{input: "gateway.example", want: "https://gateway.example", valid: true},
+		{input: " https://gateway.example:8443/ ", want: "https://gateway.example:8443", valid: true},
+		{input: "https://192.168.10.2", want: "https://192.168.10.2", valid: true},
+		{input: "http://gateway.example", valid: false},
+		{input: "https://user@gateway.example", valid: false},
+		{input: "https://gateway.example/path", valid: false},
+		{input: "https://gateway.example/?token=x", valid: false},
+		{input: "https://gateway.example/#fragment", valid: false},
+		{input: "https://gateway.example:70000", valid: false},
+		{input: "", valid: false},
+	}
+	for _, test := range tests {
+		t.Run(test.input, func(t *testing.T) {
+			got, err := NormalizeGatewayConfigURL(test.input)
+			if test.valid && (err != nil || got != test.want) {
+				t.Fatalf("NormalizeGatewayConfigURL(%q) = %q, %v; want %q", test.input, got, err, test.want)
+			}
+			if !test.valid && err == nil {
+				t.Fatalf("NormalizeGatewayConfigURL(%q) unexpectedly succeeded with %q", test.input, got)
+			}
+		})
+	}
+}
+
+func TestLoadPersistsGatewayConfigOrigin(t *testing.T) {
+	cfg, err := Load(writeConfig(t, `[station]
+gateway_config_url = "https://gateway.example:8443/"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GatewayConfigURL != "https://gateway.example:8443" {
+		t.Fatalf("Gateway config URL = %q", cfg.GatewayConfigURL)
+	}
+	if _, err := Load(writeConfig(t, `[station]
+gateway_config_url = "https://gateway.example/network"
+`)); err == nil {
+		t.Fatal("Gateway config URL with a path was accepted")
+	}
+}
 func TestLoadPreservesQuotedCommentsAndCommas(t *testing.T) {
 	path := writeConfig(t, `[station]
 name = "Engineering #1" # comments only start outside a string

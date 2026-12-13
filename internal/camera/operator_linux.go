@@ -132,7 +132,11 @@ func readGatewaySource(id string) (string, error) {
 	return string(content), nil
 }
 
-func Run(args []string, profile string) error {
+func Run(args []string, profile string, configuredGatewayAddress ...string) error {
+	gatewayAddress := ""
+	if len(configuredGatewayAddress) > 0 {
+		gatewayAddress = configuredGatewayAddress[0]
+	}
 	if len(args) == 1 && args[0] == "devices" {
 		for _, pattern := range []string{"/dev/v4l/by-id/*", "/dev/v4l/by-path/*", "/dev/video[0-9]*"} {
 			paths, _ := filepath.Glob(pattern)
@@ -169,7 +173,7 @@ func Run(args []string, profile string) error {
 		if profile == "fmu-only" {
 			return errors.New("cameras require a physical Lab Station profile")
 		}
-		return configure(action, id, dir, unit, args[2:])
+		return configure(action, id, dir, unit, args[2:], gatewayAddress)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "mediamtx.yml")); err != nil {
 		return errors.New("camera is not configured")
@@ -201,11 +205,12 @@ func Run(args []string, profile string) error {
 	}
 }
 
-func configure(action, id, dir, unit string, args []string) error {
+func configure(action, id, dir, unit string, args []string, configuredGatewayAddress string) error {
 	settings := Settings{ID: id}
 	flags := flag.NewFlagSet("camera "+action, flag.ContinueOnError)
 	flags.StringVar(&settings.StationIP, "station-ip", "", "private IPv4 of the station")
 	flags.StringVar(&settings.GatewayIP, "gateway-ip", "", "private source IPv4 the station sees for the Gateway")
+	gatewayAddress := flags.String("gateway-address", "", "HTTPS Gateway hostname or address for automatic source discovery")
 	mediaMTX := flags.String("mediamtx", "/usr/local/bin/mediamtx", "path to the standalone MediaMTX binary")
 	flags.IntVar(&settings.Port, "port", 8554, "private RTSP port unique to this camera")
 	ipMode := action == "configure-ip"
@@ -226,6 +231,12 @@ func configure(action, id, dir, unit string, args []string) error {
 	}
 	if flags.NArg() != 0 {
 		return errors.New("unexpected camera configuration arguments")
+	}
+	if strings.TrimSpace(*gatewayAddress) == "" {
+		*gatewayAddress = configuredGatewayAddress
+	}
+	if err := configureCameraAddresses(&settings, *gatewayAddress); err != nil {
+		return err
 	}
 	var cameraIP string
 	var low, high ipSource

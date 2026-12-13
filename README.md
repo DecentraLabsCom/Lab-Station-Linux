@@ -48,11 +48,15 @@ extract it, and run `install.sh` as root. For example:
 ```sh
 sudo ./install.sh \
   --profile dedicated \
-  --management-public-key 'ssh-ed25519 AAAA...'
+  --management-public-key 'ssh-ed25519 AAAA...' \
+  --gateway-address 'https://lab.example.edu'
 ```
 
 Choose the approved profile and use the management public key configured for
-the Station in Lab Gateway. The
+the Station in Lab Gateway. `--gateway-address` is optional and saves the
+Gateway HTTPS origin for automatic camera source discovery. If omitted,
+interactive camera configuration asks for the address and falls back to the
+source IP observed by the Station when discovery is unavailable. The
 [operator runbook](docs/operator-runbook.md) covers Gateway host-key
 confirmation, dependency management, graphical-session credentials, and
 readiness checks.

@@ -11,6 +11,12 @@ managed_remove() {
         if managed_matches "$1"; then rm -f "$1" "$1.sha256"; else echo "Preserved modified managed file: $1" >&2; fi
     fi
 }
+NETWORK_RULES=/etc/decentralabs/lab-station/gateway-rdp.nft
+if [ -e "$NETWORK_RULES" ] || [ -e /etc/decentralabs/lab-station/gateway-ssh-source ]; then
+    labstationctl network clear
+fi
+managed_remove /etc/systemd/system/decentralabs-labstation-network.service
+managed_remove /etc/init.d/decentralabs-labstation-network
 WAKE_CONFIG=/etc/decentralabs/lab-station/wake-interfaces
 WAKE_ORIGINAL=/etc/decentralabs/lab-station/wake-original
 WAKE_CONFIG_OWNED=0

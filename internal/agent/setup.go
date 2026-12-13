@@ -38,6 +38,8 @@ var detectSetupSupervisor = host.DetectSupervisor
 
 const sharedDirectoryMode = os.FileMode(0o770) | os.ModeSetgid
 
+var labstationOpsHomePath = "/var/lib/labstation-ops"
+
 func Setup(args []string) error {
 	flags := flag.NewFlagSet("setup", flag.ContinueOnError)
 	profile := flags.String("profile", "dedicated", "dedicated, hybrid or fmu-only")
@@ -46,6 +48,7 @@ func Setup(args []string) error {
 	configPath := flags.String("config", "/etc/decentralabs/lab-station/station.toml", "station configuration path")
 	fmuSource := flags.String("fmu-executor-source", "", "optional shared FMU Executor source directory")
 	sshPort := flags.Int("ssh-port", 0, "SSH port already configured by OpenSSH; defaults to the detected listener")
+	gatewayAddress := flags.String("gateway-address", "", "optional Gateway HTTPS hostname or address for automatic network configuration")
 	wakeInterface := flags.String("wake-interface", "", "enable and persist Wake-on-LAN for this interface")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -88,6 +91,13 @@ func Setup(args []string) error {
 		cfg.ManagementPublicKey = strings.TrimSpace(*publicKey)
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("invalid existing station configuration: %w", err)
+	}
+	if strings.TrimSpace(*gatewayAddress) != "" {
+		gatewayURL, gatewayErr := config.NormalizeGatewayConfigURL(*gatewayAddress)
+		if gatewayErr != nil {
+			return fmt.Errorf("--gateway-address: %w", gatewayErr)
+		}
+		cfg.GatewayConfigURL = gatewayURL
 	}
 	if *fmuSource != "" {
 		if !filepath.IsAbs(*fmuSource) {
@@ -653,7 +663,9 @@ func writeConfig(path string, cfg config.Config) error {
 		args[i] = strconv.Quote(value)
 	}
 	applicationCoordinates := closeCoordinatesSetting(cfg.Application.CloseCoordinates)
-	content := fmt.Sprintf("[station]\nname = %s\nprofile = %s\nversion = %s\nstate_dir = %s\nconfig_dir = %s\nlog_dir = %s\nmanagement_user = %s\nmanagement_port = %d\nmanagement_public_key = %s\ntransport = %s\nsupervisor = %s\nguard_grace_seconds = %d\nallow_local_session_eviction = %t\n\n[application]\nid = %s\ncommand = %s\nargs = [%s]\nuser = %s\n%sclose_timeout_seconds = %d\n", strconv.Quote(cfg.Name), strconv.Quote(cfg.Profile), strconv.Quote(cfg.Version), strconv.Quote(cfg.StateDir), strconv.Quote(cfg.ConfigDir), strconv.Quote(cfg.LogDir), strconv.Quote(cfg.ManagementUser), cfg.ManagementPort, strconv.Quote(cfg.ManagementPublicKey), strconv.Quote(cfg.Transport), strconv.Quote(cfg.Supervisor), cfg.GuardGraceSeconds, cfg.AllowLocalSessionEviction, strconv.Quote(cfg.Application.ID), strconv.Quote(cfg.Application.Command), strings.Join(args, ", "), strconv.Quote(cfg.Application.User), applicationCoordinates, cfg.Application.CloseTimeoutSeconds)
+	content := fmt.Sprintf(
+		"[station]\nname = %s\nprofile = %s\nversion = %s\nstate_dir = %s\nconfig_dir = %s\nlog_dir = %s\nmanagement_user = %s\nmanagement_port = %d\nmanagement_public_key = %s\ngateway_config_url = %s\ntransport = %s\nsupervisor = %s\nguard_grace_seconds = %d\nallow_local_session_eviction = %t\n\n[application]\nid = %s\ncommand = %s\nargs = [%s]\nuser = %s\n%sclose_timeout_seconds = %d\n",
+		strconv.Quote(cfg.Name), strconv.Quote(cfg.Profile), strconv.Quote(cfg.Version), strconv.Quote(cfg.StateDir), strconv.Quote(cfg.ConfigDir), strconv.Quote(cfg.LogDir), strconv.Quote(cfg.ManagementUser), cfg.ManagementPort, strconv.Quote(cfg.ManagementPublicKey), strconv.Quote(cfg.GatewayConfigURL), strconv.Quote(cfg.Transport), strconv.Quote(cfg.Supervisor), cfg.GuardGraceSeconds, cfg.AllowLocalSessionEviction, strconv.Quote(cfg.Application.ID), strconv.Quote(cfg.Application.Command), strings.Join(args, ", "), strconv.Quote(cfg.Application.User), applicationCoordinates, cfg.Application.CloseTimeoutSeconds)
 	if len(cfg.Applications) > 0 {
 		content += "\n"
 		for _, application := range cfg.Applications {
@@ -802,12 +814,19 @@ func installAuthorizedKey(key string) error {
 	if !publicKeyPattern.MatchString(key) {
 		return errors.New("invalid management public key")
 	}
-	home := "/var/lib/labstation-ops"
-	sshDir := filepath.Join(home, ".ssh")
+	sshDir := filepath.Join(labstationOpsHomePath, ".ssh")
 	if err := os.MkdirAll(sshDir, 0700); err != nil {
 		return err
 	}
-	line := `restrict,command="/usr/lib/decentralabs/lab-station/labstation-dispatcher" ` + key + "\n"
+	source, err := readSSHSource()
+	if err != nil {
+		return err
+	}
+	options := `restrict,command="/usr/lib/decentralabs/lab-station/labstation-dispatcher"`
+	if source != "" {
+		options += `,from="` + source + `"`
+	}
+	line := options + " " + key + "\n"
 	if err := atomicWrite(filepath.Join(sshDir, "authorized_keys"), []byte(line), 0600); err != nil {
 		return err
 	}

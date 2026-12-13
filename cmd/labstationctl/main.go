@@ -78,7 +78,7 @@ func runCLI(args []string) int {
 		return 2
 	}
 	if command == "camera" {
-		if err := camera.Run(args[1:], cfg.Profile); err != nil {
+		if err := camera.Run(args[1:], cfg.Profile, cfg.GatewayConfigURL); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 2
 		}
@@ -86,6 +86,12 @@ func runCLI(args []string) int {
 	}
 	instance := agent.New(cfg)
 	switch command {
+	case "network":
+		if err := agent.ConfigureNetwork(cfg, args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		return 0
 	case "tiny-desk":
 		if len(args) != 2 || args[1] != "check" {
 			fmt.Fprintln(os.Stderr, "usage: labstationctl tiny-desk check")
@@ -421,5 +427,5 @@ func submitQueue(cfg config.Config, args []string) error {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: labstationctl <status-json|identity|heartbeat|local-mode|prepare-session|release-session|power|setup|config-check|app apply|tiny-desk check|camera>")
+	fmt.Fprintln(os.Stderr, "usage: labstationctl <status-json|identity|heartbeat|local-mode|prepare-session|release-session|power|setup|config-check|app apply|tiny-desk check|network|camera>")
 }

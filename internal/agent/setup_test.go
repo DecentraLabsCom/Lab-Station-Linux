@@ -402,6 +402,22 @@ func TestCloseCoordinatesSettingOmitsEmptyAndSerializesCoordinates(t *testing.T)
 	}
 }
 
+func TestWriteConfigPersistsGatewayAddressForAutomaticDiscovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "station.toml")
+	cfg := config.Defaults()
+	cfg.GatewayConfigURL = "https://gateway.example:8443"
+	if err := writeConfig(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.GatewayConfigURL != cfg.GatewayConfigURL {
+		t.Fatalf("gateway_config_url = %q, want %q", loaded.GatewayConfigURL, cfg.GatewayConfigURL)
+	}
+}
+
 func makeReadinessExecutable(t *testing.T, path string) {
 	t.Helper()
 	if _, err := os.Stat(path); err == nil {

@@ -30,7 +30,8 @@ and Gateway public key are required:
 ```sh
 sudo ./install.sh \
   --profile dedicated \
-  --management-public-key 'ssh-ed25519 AAAA...'
+  --management-public-key 'ssh-ed25519 AAAA...' \
+  --gateway-address 'https://lab.example.edu'
 ```
 
 Replace `dedicated` with the approved profile. Add `--no-fmu-executor` when the
@@ -41,6 +42,13 @@ by a configuration tool, install OS dependencies there and add
 `xdotool` when configuring close-button coordinates.
 For an approved Wake-on-LAN interface, add `--wake-interface <interface>` only
 after checking that the NIC and firmware support the required mode.
+`--gateway-address` is optional: supply the Gateway HTTPS hostname that resolves
+to a trusted listener reachable from the Station VLAN. Lab Manager includes
+its HTTPS origin in the Linux install command. Setup stores it so
+Linux camera configuration can fetch its source IP automatically. If omitted,
+interactive camera configuration asks for the Gateway address. When that path
+is unavailable or untrusted, it asks for the source IP the Station observes;
+non-interactive configuration can pass `--gateway-ip` instead.
 
 Setup creates the restricted `labstation-ops` SSH account and service users. It
 does not generate, request, or display an RDP password for `labuser`; a newly
@@ -356,6 +364,26 @@ out-of-band value and confirm it explicitly. Then run the Station verification
 and wait for an authenticated Station Contract v3 identity and readiness result.
 An SSH banner or an unverified discovery result does not establish station
 identity.
+
+### Restrict SSH and XRDP to Gateway traffic
+
+From the local console, run `sudo labstationctl network check` to see the
+sources proposed for the installed profile. When using the Gateway HTTPS
+document, the check compares the address selected by local routing with the
+address Gateway observed. Confirm a connection using the actual Gateway before
+applying. If the reported addresses cannot be used, for example behind NAT,
+pass `--ssh-source` and, on graphical Stations, `--rdp-source` with the private
+IPv4 sources observed at the Station. Supply the same options to
+`sudo labstationctl network apply`.
+
+The apply operation restricts the Lab Gateway key for `labstation-ops`.
+On graphical Stations with nftables installed it also adds a persistent
+filter for the XRDP TCP port, allowing the selected source and loopback.
+The host firewall must also permit that traffic. After applying, verify a
+fresh SSH and RDP connection through Gateway before leaving the local console.
+Use `sudo labstationctl network clear` from that console to remove these scopes.
+If another firewall tool flushes the entire nftables ruleset, reapply the
+Station rules after the reload.
 
 On the host, inspect local status and the service without printing secrets:
 

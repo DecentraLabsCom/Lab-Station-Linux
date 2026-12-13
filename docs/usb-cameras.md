@@ -17,14 +17,21 @@ device must be readable by that group.
 labstationctl camera devices
 sudo labstationctl camera configure workbench \
   --device=/dev/v4l/by-id/usb-CAMERA-video-index0 \
-  --station-ip=192.168.10.32 --gateway-ip=192.168.10.10
+  --gateway-address=https://lab.example.edu
 sudo labstationctl camera status workbench
 ```
 
 Choose the device from the listing. Prefer its persistent `by-id` or
-`by-path` entry. Use the station's private address and the source address it
-actually sees from Gateway connections. Keep RTSP on the private lab network
-or a VPN. If the station blocks inbound traffic by default, permit the
+`by-path` entry. When setup saved
+`--gateway-address`, the command reads the camera source from Gateway's trusted
+HTTPS network document. If no address was saved, an interactive command asks
+for it. If Gateway reports NAT, cannot reach the document, or has no fixed
+camera-relay macvlan address, the command asks for the source address that the
+Station actually sees. The command also uses the Station IP observed by Gateway
+if it is assigned locally. For manual non-interactive setup, supply both
+`--gateway-ip` and `--station-ip`. Use `--station-ip` to select another private
+address for RTSP. Keep RTSP on the private lab
+network or a VPN. If the station blocks inbound traffic by default, permit the
 configured TCP port only from that Gateway address.
 
 The generated `gateway-source.yml` contains the Gateway read credential. Keep
@@ -72,7 +79,7 @@ sudo labstationctl camera configure-ip bench-ip \
 Omit `--high-source-file` for one profile. For a self-signed RTSPS certificate,
 you can supply its verified SHA-256 fingerprint as 64 hexadecimal digits via
 `--source-fingerprint`. This mode requires MediaMTX and forwards the camera
-profiles without re-encoding. Its service listens on `--station-ip` and
+profiles without re-encoding. Its service listens on the selected Station IP and
 permits reads only from the Gateway source IP with its read credential.
 
 Use the same `camera status`, `start`, `stop` and `remove` commands as for USB.

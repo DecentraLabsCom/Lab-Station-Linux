@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -39,6 +40,7 @@ type Config struct {
 	ManagementUser            string
 	ManagementPort            int
 	ManagementPublicKey       string
+	GatewayConfigURL          string
 	Transport                 string
 	Supervisor                string
 	GuardGraceSeconds         int
@@ -115,6 +117,13 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.ManagementUser != "labstation-ops" {
 		return cfg, errors.New("management user must be labstation-ops")
+	}
+	if cfg.GatewayConfigURL != "" {
+		gatewayURL, err := NormalizeGatewayConfigURL(cfg.GatewayConfigURL)
+		if err != nil {
+			return cfg, fmt.Errorf("gateway_config_url: %w", err)
+		}
+		cfg.GatewayConfigURL = gatewayURL
 	}
 	if cfg.ManagementPort < 1 || cfg.ManagementPort > 65535 {
 		return cfg, errors.New("management_port must be between 1 and 65535")
@@ -228,6 +237,31 @@ func pathWithin(path, root string) bool {
 	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }
 
+// NormalizeGatewayConfigURL accepts a Gateway hostname or address and returns
+// its HTTPS origin. The station network document is always fetched from a
+// fixed well-known path on that origin.
+func NormalizeGatewayConfigURL(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", errors.New("Gateway address is required")
+	}
+	if !strings.Contains(value, "://") {
+		value = "https://" + value
+	}
+	parsed, err := url.ParseRequestURI(value)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil ||
+		(parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Hostname() == "" {
+		return "", errors.New("use a trusted HTTPS Gateway hostname or address without a path")
+	}
+	if port := parsed.Port(); port != "" {
+		portNumber, err := strconv.Atoi(port)
+		if err != nil || portNumber < 1 || portNumber > 65535 {
+			return "", errors.New("Gateway HTTPS port must be between 1 and 65535")
+		}
+	}
+	return "https://" + parsed.Host, nil
+}
+
 func (c *Config) assign(section, key string, value any) error {
 	text, isString := value.(string)
 	boolean, isBool := value.(bool)
@@ -278,6 +312,11 @@ func (c *Config) assign(section, key string, value any) error {
 			return typeError(key, "string")
 		}
 		c.ManagementPublicKey = text
+	case "station.gateway_config_url":
+		if !isString {
+			return typeError(key, "string")
+		}
+		c.GatewayConfigURL = text
 	case "station.transport":
 		if !isString {
 			return typeError(key, "string")

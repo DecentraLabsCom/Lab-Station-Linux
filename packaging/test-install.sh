@@ -14,7 +14,7 @@ PAYLOAD="$TEMP_DIR/payload"
 mkdir -p "$PAYLOAD/usr/bin" "$PAYLOAD/usr/lib/decentralabs/lab-station"
 cat > "$PAYLOAD/usr/bin/labstationctl" <<'EOF'
 #!/bin/sh
-printf '%s\n' "$@" > "$LABSTATION_TEST_SETUP_ARGS"
+printf '%s\n' "$@" >> "$LABSTATION_TEST_SETUP_ARGS"
 EOF
 chmod 0755 "$PAYLOAD/usr/bin/labstationctl"
 printf '#!/bin/sh\nexit 0\n' > "$PAYLOAD/usr/bin/labstationd"
@@ -40,6 +40,7 @@ export LABSTATION_TEST_SETUP_ARGS="$TEMP_DIR/setup-args"
 sh "$ROOT/packaging/install.sh" \
     --profile hybrid \
     --management-public-key 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA station-test' \
+    --gateway-address https://gateway.example:8443 \
     --wake-interface enp0s1 \
     --no-install-deps
 
@@ -67,6 +68,8 @@ setup
 hybrid
 --management-public-key
 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA station-test
+--gateway-address
+https://gateway.example:8443
 --wake-interface
 enp0s1
 --no-install-deps
@@ -82,4 +85,14 @@ set -e
 test "$invalid_profile_status" -eq 2
 test "$invalid_key_status" -eq 2
 
-echo 'Linux installer option-forwarding and validation smoke checks passed.'
+# Uninstall must ask the agent to remove its narrowly scoped network policy
+# before deleting managed binaries and service files.
+mkdir -p /etc/decentralabs/lab-station
+: > /etc/decentralabs/lab-station/gateway-rdp.nft
+printf '10.192.38.242\n' > /etc/decentralabs/lab-station/gateway-ssh-source
+sh "$ROOT/packaging/uninstall.sh"
+expected_network_clear="$TEMP_DIR/expected-network-clear"
+printf 'network\nclear\n' > "$expected_network_clear"
+tail -n 2 "$LABSTATION_TEST_SETUP_ARGS" | diff -u "$expected_network_clear" -
+
+echo 'Linux installer forwarding, validation, and network cleanup smoke checks passed.'

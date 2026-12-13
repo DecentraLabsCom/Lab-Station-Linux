@@ -138,6 +138,57 @@ func TestConfigureNetworkFmuOnlyNeedsOnlySSHSource(t *testing.T) {
 	}
 }
 
+func TestConfigureNetworkRejectsInvalidActionsAndArguments(t *testing.T) {
+	cfg := config.Defaults()
+	for _, args := range [][]string{
+		nil,
+		{"unknown"},
+		{"check", "--unknown-flag"},
+		{"check", "unexpected"},
+	} {
+		if err := ConfigureNetwork(cfg, args); err == nil {
+			t.Errorf("ConfigureNetwork(%v) unexpectedly succeeded", args)
+		}
+	}
+
+	cfg.Profile = "fmu-only"
+	if err := ConfigureNetwork(cfg, []string{"check", "--ssh-source", "10.192.38.242", "--rdp-source", "10.192.38.241"}); err == nil || !strings.Contains(err.Error(), "does not use XRDP") {
+		t.Fatalf("FMU-only RDP source error = %v", err)
+	}
+}
+
+func TestConfigureNetworkReportsDiscoveryAndPortConflicts(t *testing.T) {
+	oldFetch, oldRoute, oldXRDPPath := fetchStationNetworkDocument, verifyStationRoute, xrdpConfigPath
+	t.Cleanup(func() {
+		fetchStationNetworkDocument, verifyStationRoute, xrdpConfigPath = oldFetch, oldRoute, oldXRDPPath
+	})
+	fetchStationNetworkDocument = func(string) (gatewaynetwork.Document, error) {
+		return gatewaynetwork.Document{}, errors.New("Gateway unavailable")
+	}
+	cfg := config.Defaults()
+	cfg.Profile = "hybrid"
+	cfg.GatewayConfigURL = "https://gateway.example"
+	if err := ConfigureNetwork(cfg, []string{"check"}); err == nil || !strings.Contains(err.Error(), "Gateway unavailable") {
+		t.Fatalf("Gateway discovery error = %v", err)
+	}
+
+	fetchStationNetworkDocument = func(string) (gatewaynetwork.Document, error) {
+		return gatewaynetwork.Document{
+			OpsWorkerSourceIP: "10.192.38.242", GuacdSourceIP: "10.192.38.241",
+			ObservedStationIP: "10.192.38.20",
+		}, nil
+	}
+	verifyStationRoute = func(string, string) error { return nil }
+	xrdpConfigPath = filepath.Join(t.TempDir(), "xrdp.ini")
+	if err := os.WriteFile(xrdpConfigPath, []byte("[Globals]\nport=2222\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ManagementPort = 2222
+	if err := ConfigureNetwork(cfg, []string{"check"}); err == nil || !strings.Contains(err.Error(), "cannot share the same managed port") {
+		t.Fatalf("SSH/XRDP port collision error = %v", err)
+	}
+}
+
 func TestXrdpTCPPortReadsOnlyOneGlobalPortAndRejectsAmbiguousValues(t *testing.T) {
 	oldPath := xrdpConfigPath
 	t.Cleanup(func() { xrdpConfigPath = oldPath })
@@ -361,6 +412,20 @@ func TestApplyNetworkScopesRollsBackSSHWhenXRDPSetupFails(t *testing.T) {
 	}
 }
 
+func TestApplyNetworkScopesStopsWhenNftablesValidationFails(t *testing.T) {
+	preserveNetworkTestState(t)
+	setNetworkTestPaths(t)
+	networkFirewallCheck = func(string) ([]byte, error) { return []byte("bad rule"), errors.New("invalid") }
+	cfg := config.Defaults()
+	cfg.ManagementPublicKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey test"
+	if err := applyNetworkScopes(cfg, "10.192.38.242", "bad nft rules"); err == nil || !strings.Contains(err.Error(), "bad rule") {
+		t.Fatalf("applyNetworkScopes() validation error = %v", err)
+	}
+	if _, err := os.Stat(sshSourcePath); !os.IsNotExist(err) {
+		t.Fatalf("SSH scope changed before nftables validation: %v", err)
+	}
+}
+
 func TestCheckRDPFirewallIncludesValidationOutput(t *testing.T) {
 	preserveNetworkTestState(t)
 	networkFirewallCheck = func(rules string) ([]byte, error) {
@@ -388,6 +453,45 @@ func TestInstallRDPFirewallRejectsMissingNFTAndUnsupportedSupervisor(t *testing.
 		networkCommandLookPath = func(string) (string, error) { return "/usr/sbin/nft", nil }
 		networkDetectSupervisor = func() host.Supervisor { return nil }
 		if err := installRDPFirewall("rules"); err == nil || !strings.Contains(err.Error(), "requires systemd or OpenRC") {
+			t.Fatalf("installRDPFirewall() error = %v", err)
+		}
+	})
+}
+
+func TestInstallRDPFirewallRollsBackOnServiceManagerFailures(t *testing.T) {
+	t.Run("systemd enable failure restores rules", func(t *testing.T) {
+		preserveNetworkTestState(t)
+		setNetworkTestPaths(t)
+		networkCommandLookPath = func(string) (string, error) { return "/usr/sbin/nft", nil }
+		networkDetectSupervisor = func() host.Supervisor { return networkTestSupervisor("systemd") }
+		networkCommandRun = func(name string, args ...string) error {
+			if name == "systemctl" && len(args) > 0 && args[0] == "enable" {
+				return errors.New("enable failed")
+			}
+			return nil
+		}
+		err := installRDPFirewall("new rules")
+		if err == nil || !strings.Contains(err.Error(), "enable failed") {
+			t.Fatalf("installRDPFirewall() error = %v", err)
+		}
+		if _, err := os.Stat(rdpRulesPath); !os.IsNotExist(err) {
+			t.Fatalf("failed install left XRDP rules in place: %v", err)
+		}
+	})
+
+	t.Run("OpenRC registration failure is returned", func(t *testing.T) {
+		preserveNetworkTestState(t)
+		setNetworkTestPaths(t)
+		networkCommandLookPath = func(string) (string, error) { return "/usr/sbin/nft", nil }
+		networkDetectSupervisor = func() host.Supervisor { return networkTestSupervisor("openrc") }
+		networkCommandRun = func(name string, args ...string) error {
+			if name == "rc-update" && len(args) > 0 && args[0] == "add" {
+				return errors.New("registration failed")
+			}
+			return nil
+		}
+		err := installRDPFirewall("new rules")
+		if err == nil || !strings.Contains(err.Error(), "registration failed") {
 			t.Fatalf("installRDPFirewall() error = %v", err)
 		}
 	})
@@ -446,4 +550,46 @@ func TestClearNetworkScopesProtectsModifiedRulesAndRemovesOwnedScopes(t *testing
 			}
 		})
 	}
+}
+
+func TestClearNetworkScopesRejectsMissingSupervisorAndActiveRules(t *testing.T) {
+	writeRules := func(t *testing.T) {
+		t.Helper()
+		rules := []byte("managed nft rules\n")
+		if err := os.WriteFile(rdpRulesPath, rules, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		digest := sha256.Sum256(rules)
+		if err := os.WriteFile(rdpRulesPath+".sha256", []byte(fmt.Sprintf("%x\n", digest)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("missing supervisor", func(t *testing.T) {
+		preserveNetworkTestState(t)
+		setNetworkTestPaths(t)
+		writeRules(t)
+		networkDetectSupervisor = func() host.Supervisor { return nil }
+		if err := clearNetworkScopes(config.Defaults()); err == nil || !strings.Contains(err.Error(), "could not identify") {
+			t.Fatalf("clearNetworkScopes() supervisor error = %v", err)
+		}
+	})
+
+	t.Run("nftables table still exists", func(t *testing.T) {
+		preserveNetworkTestState(t)
+		setNetworkTestPaths(t)
+		writeRules(t)
+		networkDetectSupervisor = func() host.Supervisor { return networkTestSupervisor("systemd") }
+		networkCommandRun = func(name string, args ...string) error {
+			if name == "nft" && len(args) > 0 && args[0] == "delete" {
+				return errors.New("delete failed")
+			}
+			return nil
+		}
+		networkCommandOutput = func(string, ...string) ([]byte, error) {
+			return []byte("table inet decentralabs_labstation_rdp\n"), nil
+		}
+		if err := clearNetworkScopes(config.Defaults()); err == nil || !strings.Contains(err.Error(), "delete failed") {
+			t.Fatalf("clearNetworkScopes() nftables error = %v", err)
+		}
+	})
 }

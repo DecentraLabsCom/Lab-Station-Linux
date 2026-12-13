@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +22,13 @@ func (s networkTestSupervisor) Name() string                      { return strin
 func (networkTestSupervisor) Available() bool                     { return true }
 func (networkTestSupervisor) ServiceState(string) (string, error) { return "active", nil }
 func (networkTestSupervisor) ServiceAction(string, string) error  { return nil }
+
+type networkTestRouteConnection struct {
+	local net.Addr
+}
+
+func (c networkTestRouteConnection) LocalAddr() net.Addr { return c.local }
+func (networkTestRouteConnection) Close() error          { return nil }
 
 func preserveNetworkTestState(t *testing.T) {
 	t.Helper()
@@ -303,6 +312,34 @@ func TestCheckStationRouteRejectsInvalidOrSelfPeerBeforeNetworkDial(t *testing.T
 		if err := checkStationRoute(test.source, test.observed); err == nil {
 			t.Errorf("checkStationRoute(%q, %q) succeeded", test.source, test.observed)
 		}
+	}
+}
+
+func TestCheckStationRouteRequiresTheSelectedLocalAddressToMatchGatewayObservation(t *testing.T) {
+	oldDial := dialStationRoute
+	t.Cleanup(func() { dialStationRoute = oldDial })
+	dialStationRoute = func(peer netip.AddrPort) (stationRouteConnection, error) {
+		if peer != netip.MustParseAddrPort("10.192.38.241:9") {
+			t.Fatalf("route peer = %s", peer)
+		}
+		return networkTestRouteConnection{local: &net.UDPAddr{IP: net.ParseIP("10.192.38.20"), Port: 40000}}, nil
+	}
+	if err := checkStationRoute("10.192.38.241", "10.192.38.20"); err != nil {
+		t.Fatalf("matching route was rejected: %v", err)
+	}
+
+	dialStationRoute = func(netip.AddrPort) (stationRouteConnection, error) {
+		return networkTestRouteConnection{local: &net.UDPAddr{IP: net.ParseIP("10.192.38.21"), Port: 40000}}, nil
+	}
+	if err := checkStationRoute("10.192.38.241", "10.192.38.20"); err == nil || !strings.Contains(err.Error(), "local route uses") {
+		t.Fatalf("mismatched local route error = %v", err)
+	}
+
+	dialStationRoute = func(netip.AddrPort) (stationRouteConnection, error) {
+		return nil, errors.New("route unavailable")
+	}
+	if err := checkStationRoute("10.192.38.241", "10.192.38.20"); err == nil || !strings.Contains(err.Error(), "no local route") {
+		t.Fatalf("unavailable route error = %v", err)
 	}
 }
 

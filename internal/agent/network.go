@@ -28,6 +28,15 @@ var openRCNetworkUnitPath = "/etc/init.d/" + networkUnit
 
 var fetchStationNetworkDocument = gatewaynetwork.Fetch
 var verifyStationRoute = checkStationRoute
+
+type stationRouteConnection interface {
+	LocalAddr() net.Addr
+	Close() error
+}
+
+var dialStationRoute = func(peer netip.AddrPort) (stationRouteConnection, error) {
+	return net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(peer))
+}
 var networkCommandRun = func(name string, args ...string) error {
 	return exec.Command(name, args...).Run()
 }
@@ -140,7 +149,7 @@ func checkStationRoute(source, observed string) error {
 		return errors.New("Gateway did not observe a distinct private Station IPv4")
 	}
 	// Connecting a UDP socket selects a route without sending a datagram.
-	conn, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(peer, 9)))
+	conn, err := dialStationRoute(netip.AddrPortFrom(peer, 9))
 	if err != nil {
 		return errors.New("no local route to the published source")
 	}

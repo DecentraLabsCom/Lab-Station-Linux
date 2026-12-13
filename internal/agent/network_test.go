@@ -57,7 +57,10 @@ func TestConfigureNetworkManualSourcesSkipGatewayLookupAndValidateAddresses(t *t
 		t.Fatal("explicit source addresses must not trigger Gateway lookup")
 		return gatewaynetwork.Document{}, nil
 	}
-	verifyStationRoute = func(string, string) error { t.Fatal("manual sources do not require discovered route check"); return nil }
+	verifyStationRoute = func(string, string) error {
+		t.Fatal("manual sources do not require discovered route check")
+		return nil
+	}
 	xrdpConfigPath = filepath.Join(t.TempDir(), "xrdp.ini")
 	if err := os.WriteFile(xrdpConfigPath, []byte("[Globals]\n"), 0o600); err != nil {
 		t.Fatal(err)
